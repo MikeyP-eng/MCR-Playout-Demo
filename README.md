@@ -1,0 +1,110 @@
+# MCR Cloud Playout: local demo
+
+A working, free, fully local demo of the MCR Cloud Playout system described in
+the v0.6 spec. One command starts a complete channel on one computer: schedule,
+playout, live switching, graphics, SCTE-35 ad breaks, dual-path mezzanine over SRT,
+an HLS ladder, server-side ad insertion, EPG, as-run, monitoring and dual-region
+automation.
+
+> **The playout engine here is a stand-in** (Python + FFmpeg), not Brane's in-house
+> engine. It exists so the rest of the system can be built and shown end to end.
+> Everything around it (automation, scheduler, GUI, EPG, as-run, ad logic,
+> monitoring) is the real code and is structured to move to AWS unchanged.
+
+## Run it on the Chromebook
+
+**1. Turn on Linux** (once): Settings > About ChromeOS > Developers > Linux development
+environment > Set up. Give it at least 15 GB of disk. Open the **Terminal** app.
+
+**2. Install Docker and the GitHub CLI** (once). Paste into the Terminal:
+
+```sh
+sudo apt-get update && sudo apt-get install -y ca-certificates curl git gh
+curl -fsSL https://get.docker.com | sudo sh
+sudo usermod -aG docker $USER
+```
+
+Close the Terminal window and open it again (so the docker group applies).
+
+**3. Get the code** (once). Sign in to GitHub and clone the private repo:
+
+```sh
+gh auth login        # choose GitHub.com, HTTPS, "Login with a web browser"
+gh repo clone MikeyP-eng/MCR-Playout-Demo
+```
+
+(Alternative: on github.com, Code > Download ZIP, then in the Files app drag the
+ZIP into "Linux files" and run `unzip MCR-Playout-Demo-main.zip`.)
+
+**4. Start the demo:**
+
+```sh
+cd MCR-Playout-Demo
+./scripts/start.sh
+```
+
+The first start builds the image and generates demo media (5 to 15 minutes).
+Later starts take seconds. When it prints **On air**, open
+**http://localhost:8080** in Chrome.
+
+**5. Check it:** `./scripts/check.sh` prints PASS/FAIL for each part of the chain.
+
+**Stop:** `docker compose down` (keeps schedule and media).
+**Reset everything:** `docker compose down -v`.
+**Update to the latest code:** `git pull && ./scripts/start.sh`.
+
+## What to show (demo script)
+
+| Step | Where | What happens |
+|---|---|---|
+| Channel on air | On air tab | Preview player plays the channel; on-air item, progress and next item update live. |
+| Daily grid | Schedule tab | Today's 24 h playlist (template-filled). Items on air or within 30 s are locked. Insert a clip, an ad break or a live window; move or delete future items. Ad breaks move as one block. |
+| Media ingest | Media tab | Upload any video: it is normalised to the house format (720p25 H.264/AAC 48 kHz) and QC'd (black and silence detection). Then schedule it. |
+| Take live | On air tab | "Take live" switches to the SRT studio feed (`live1`); "Return to schedule" joins the schedule in progress. Scheduled live windows switch automatically. |
+| Graphics | On air tab | Logo, clock and lower third on and off (rendered progressive; see the field-order test). |
+| Ad breaks + SCTE-35 | On air tab / Status | "Ad break now" (or any scheduled break) emits SCTE-35 splice_insert into both mezzanine paths; TSDuck on each path shows the event. |
+| Server-side ad insertion | On air tab, player menu | "Viewer HLS with ad insertion" replaces the linear house ads with targeted ads during breaks (MediaTailor stand-in). "HLS + SCTE-35 cues" shows the cue-tagged origin. |
+| Dual-region automation | `./scripts/failover-demo.sh` | Stop region A: B takes over in about 10 s. Stop B too: the player keeps airing from its local cache (covers more than 24 h). Restart: the region with the newest data leads. |
+| EPG | EPG tab, `/epg.xml` | XMLTV generated from the schedule. |
+| As-run | As-run tab, CSV | Every start, end, splice and gap with planned time and deviation. |
+| Monitoring | Status tab | Alarms, both SRT paths (bitrate, continuity errors, SCTE-35, PID map), HLS freshness, engine timing, region roles. |
+
+## Live input from OBS (optional)
+
+The built-in `live-sim` service publishes a test studio feed so take-live works
+without OBS. To use OBS on another computer instead: `docker compose stop live-sim`,
+then in ChromeOS Settings > Linux > Port forwarding add UDP 8890. In OBS set
+Stream > Custom, server `srt://<chromebook-ip>:8890?streamid=publish:live1`
+(or RTMP `rtmp://<chromebook-ip>/live1` after forwarding TCP 1935).
+
+## Tests
+
+```sh
+./scripts/check.sh                                              # end-to-end smoke check
+docker compose run --rm engine python3 -m tests.field_order_test # interlace field-order test
+./scripts/failover-demo.sh                                      # dual-region failover and cache
+python3 scripts/soak.py 24                                      # 24 h unattended run, writes a CSV
+```
+
+The field-order test renders 50p progressive frames with graphics, interlaces and
+encodes them exactly as the engine does for interlaced channels (1080i25, top field
+first), then checks the signalled field order, the temporal order of the separated
+fields and ffmpeg's `idet` result. Setting
+`FIELD_TEST_CHAIN="tinterlace=mode=interleave_bottom,setfield=tff"` runs a negative
+control that must FAIL.
+
+## Settings
+
+Copy `.env.example` to `.env` (start.sh does this). Useful: `X264_PRESET=ultrafast`
+on slow machines, `VIDEO_SCAN=interlaced` to run the channel interlaced, `TZ` for the
+schedule's day boundaries.
+
+The stack uses well under one CPU core on a modern x86 machine (measured: about 0.8
+core, 1 GB RAM). Images are multi-arch (amd64 and arm64); it has been tested on
+x86-64 only so far.
+
+## More
+
+* [docs/architecture.md](docs/architecture.md): services, signal flow, design choices
+* [docs/aws-mapping.md](docs/aws-mapping.md): what changes when this moves to AWS
+* [docs/requirements-coverage.md](docs/requirements-coverage.md): which spec requirements the demo shows

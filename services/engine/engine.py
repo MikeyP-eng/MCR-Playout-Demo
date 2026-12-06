@@ -125,6 +125,13 @@ class PlaylistCache:
         with self.lock:
             return self.items[-1]["start"] + self.items[-1]["slot"] if self.items else 0
 
+    def fillers(self):
+        with self.lock:
+            for i in self.items:
+                if i.get("role") == "filler" and i.get("filename"):
+                    return [i]
+            return []
+
     def ads(self):
         with self.lock:
             seen, out = set(), []
@@ -324,7 +331,13 @@ class Engine:
             self.asrun.log("start", item, ts=t, operator_break=True)
         else:
             item = None
-            self.asrun.log("gap", None, ts=t)
+            filler = self.playlist.fillers()
+            if filler:
+                f = filler[0]
+                src = file_source(os.path.join(MEDIA_DIR, f["filename"]), 0, W, H, R, label="gap filler")
+                item = {**f, "id": "gap-filler", "title": f"Gap filler: {f['title']}", "role": "filler",
+                        "start": t, "slot": None}
+            self.asrun.log("gap", item, ts=t, filler=bool(item))
         self._close(prev_src)
         self.cur_key, self.cur_item, self.cur_src = key, item, src
 
@@ -371,6 +384,10 @@ class Engine:
             elif src.live:
                 v = self.last_frame if time.time() - src.started < 3 and src.frames_out else \
                     self.slate("Live source unavailable", "Waiting for the SRT feed")
+            elif src.finished() and key[0] == "gap" and self.cur_item:
+                self._close(src)
+                self.cur_src = file_source(os.path.join(MEDIA_DIR, self.cur_item["filename"]), 0, W, H, R, label="gap filler")
+                v = self.last_frame
             elif src.finished():
                 v = self.black  # clip shorter than its slot: pad with black
             else:

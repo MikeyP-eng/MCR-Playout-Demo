@@ -118,7 +118,7 @@ async function refreshMedia() {
   await loadMedia();
   $('#mediaTbl tbody').innerHTML = media.map((m) => `<tr><td>${esc(m.title)}</td><td>${m.kind}</td><td>${fmtD(m.duration)}</td>
     <td>${m.status === 'ready' ? '<span class="pill green">ready</span>' : `<span class="pill amber">${m.status}</span>`}</td>
-    <td class="muted small">${m.id}</td><td><button onclick="delMedia('${m.id}')">&times;</button></td></tr>`).join('');
+    <td class="muted small">${esc(m.notes || '')}</td><td class="muted small">${m.id}</td><td><button onclick="delMedia('${m.id}')">&times;</button></td></tr>`).join('');
 }
 async function delMedia(id) { if (confirm('Delete from library? Scheduled items will show a slate.')) { await api('/api/media/' + id, { method: 'DELETE' }); refreshMedia(); } }
 $('#upForm').onsubmit = async (e) => {

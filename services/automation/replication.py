@@ -90,10 +90,13 @@ class Replicator:
         now = time.time()
         if peer:
             if self.role == "starting":
-                if peer["role"] == "leader":
-                    self._set("follower", peer["epoch"])
-                elif self.preferred:
+                # The region holding the highest epoch has the newest data and leads.
+                mine = (self.epoch, self.preferred)
+                if peer["role"] == "leader" and peer["epoch"] >= self.epoch:
+                    self._set("follower")
+                elif peer["role"] == "leader" or mine > (peer["epoch"], not self.preferred):
                     self._set("leader")
+                    self.note(f"region {self.region} leads on start (epoch {self.epoch} vs peer {peer['epoch']})")
                 else:
                     self._set("follower")
                     return
@@ -106,7 +109,8 @@ class Replicator:
                     if peer["data_version"] != self.store.get_meta("data_version", 0) or peer["epoch"] != self.epoch:
                         self._pull()
                         self._set("follower", peer["epoch"])
-                elif peer["role"] in ("follower", "starting") and self.preferred:
+                elif peer["role"] in ("follower", "starting") and \
+                        (self.epoch, self.preferred) > (peer["epoch"], not self.preferred):
                     self.promote("no leader in either region")
         else:
             down_for = now - (self.last_peer_ok or self.started)

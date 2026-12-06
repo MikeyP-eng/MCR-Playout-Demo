@@ -114,8 +114,8 @@ services:
         ffmpeg -nostdin -loglevel error -re
         -f lavfi -i "testsrc=s=640x360:r=25"
         -f lavfi -i "sine=frequency=220:sample_rate=48000"
-        -vf "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='LIVE STUDIO (simulated SRT feed) %{localtime}':fontsize=22:fontcolor=white:box=1:boxcolor=red@0.7:x=20:y=20"
-        -c:v libx264 -preset ultrafast -tune zerolatency -g 25 -b:v 1M -c:a aac -b:a 96k
+        -vf "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='LIVE STUDIO (simulated SRT feed) %{localtime}':fontsize=20:fontcolor=white:box=1:boxcolor=red@0.7:x=(w-tw)/2:y=h-90"
+        -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 25 -b:v 1M -c:a aac -b:a 96k
         -f mpegts "srt://mediamtx:8890?streamid=publish:live1&pkt_size=1316";
         sleep 3; done
     environment: { TZ: "${TZ:-America/New_York}" }

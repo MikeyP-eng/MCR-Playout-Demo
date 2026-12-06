@@ -132,6 +132,16 @@ def has_audio(path):
     return bool(out.stdout.strip())
 
 
+def qc(path):
+    """Automatic QC on ingest: black frames (>= 1 s) and silence (>= 2 s)."""
+    err = subprocess.run(["ffmpeg", "-nostdin", "-i", path, "-vf", "blackdetect=d=1:pix_th=0.10",
+                          "-af", "silencedetect=n=-50dB:d=2", "-f", "null", "-"],
+                         capture_output=True, text=True).stderr
+    black = err.count("black_start:")
+    silence = err.count("silence_start:")
+    return f"QC: {black} black segment(s) >= 1 s, {silence} silence(s) >= 2 s" + ("" if black or silence else " (pass)")
+
+
 def ingest(mid, src):
     """Normalise to the house format so the player never has to cope with odd files."""
     dst = f"{MEDIA_DIR}/library/{mid}.mp4"
@@ -149,7 +159,7 @@ def ingest(mid, src):
     m = store.get_media(mid)
     try:
         subprocess.run(cmd, check=True, capture_output=True)
-        m.update(status="ready", filename=f"library/{mid}.mp4", duration=probe_duration(dst))
+        m.update(status="ready", filename=f"library/{mid}.mp4", duration=probe_duration(dst), notes=qc(dst))
     except subprocess.CalledProcessError as e:
         m.update(status="failed", notes=(e.stderr or b"").decode()[-300:])
     store.put_media(m)
@@ -251,6 +261,10 @@ def day_insert(day: str, body: dict):
             ids = [i["id"] for i in tail]
             if body["after_id"] in ids:
                 idx = ids.index(body["after_id"]) + 1
+        # never split an ad break: move the insertion point to the end of the break
+        while 0 < idx < len(tail) and tail[idx].get("break_id") and \
+                tail[idx].get("break_id") == tail[idx - 1].get("break_id"):
+            idx += 1
         return tail[:idx] + new + tail[idx:]
     return _edit(day, fn)
 
@@ -275,15 +289,21 @@ def day_delete(day: str, body: dict):
 
 @app.post("/api/days/{day}/move")
 def day_move(day: str, body: dict):
+    """Move an item (or its whole ad break) one position up or down; breaks stay intact."""
     def fn(tail):
-        ids = [i["id"] for i in tail]
-        if body["id"] not in ids:
+        blocks = []
+        for it in tail:
+            if blocks and it.get("break_id") and blocks[-1][-1].get("break_id") == it.get("break_id"):
+                blocks[-1].append(it)
+            else:
+                blocks.append([it])
+        i = next((k for k, b in enumerate(blocks) if any(x["id"] == body["id"] for x in b)), None)
+        if i is None:
             raise HTTPException(409, "item is on air, locked or unknown")
-        i = ids.index(body["id"])
         j = i + (1 if body.get("dir") == "down" else -1)
-        if 0 <= j < len(tail):
-            tail[i], tail[j] = tail[j], tail[i]
-        return tail
+        if 0 <= j < len(blocks):
+            blocks[i], blocks[j] = blocks[j], blocks[i]
+        return [x for b in blocks for x in b]
     return _edit(day, fn)
 
 
