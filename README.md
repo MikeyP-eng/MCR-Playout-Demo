@@ -85,6 +85,8 @@ Stream > Custom, server `srt://<chromebook-ip>:8890?streamid=publish:live1`
 docker compose run --rm engine python3 -m tests.field_order_test # interlace field-order test
 ./scripts/failover-demo.sh                                      # dual-region failover and cache
 python3 scripts/soak.py 24                                      # 24 h unattended run, writes a CSV
+python3 scripts/load-test-schedule.py                           # test pack: ingest test clips + insert test schedule
+python3 scripts/verify-test-run.py testpack/run-sheet-*.csv    # check the test run against the as-run log
 ```
 
 The field-order test renders 50p progressive frames with graphics, interlaces and

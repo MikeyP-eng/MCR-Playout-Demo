@@ -1,0 +1,84 @@
+{
+ "name": "MCR Test Run 1",
+ "description": "About 21 minutes. Inserted into today's playlist right after the item on air (or at --at HH:MM). Step IDs match the test plan.",
+ "items": [
+  {
+   "clip": "T01",
+   "step": "TS-03 line-up"
+  },
+  {
+   "clip": "T02",
+   "step": "TS-03 start accuracy (countdown)"
+  },
+  {
+   "clip": "T03",
+   "step": "TS-04 29.97p conversion, A/V sync"
+  },
+  {
+   "break": [
+    "T09",
+    "T10"
+   ],
+   "step": "TS-06/TS-07 break 1 (15+30 s), SCTE-35 + SSAI"
+  },
+  {
+   "clip": "T04",
+   "step": "TS-04 SD 4:3 pillarbox"
+  },
+  {
+   "break": [
+    "T11",
+    "T12"
+   ],
+   "step": "TS-06 break 2, odd-length ad (14.92 s)"
+  },
+  {
+   "clip": "T05",
+   "step": "TS-04 vertical source"
+  },
+  {
+   "live": {
+    "title": "Live: test studio window",
+    "path": "live1",
+    "seconds": 60
+   },
+   "step": "TS-08 scheduled live window"
+  },
+  {
+   "clip": "T13",
+   "step": "TS-08 return from live via slate"
+  },
+  {
+   "clip": "T06",
+   "step": "TS-04 no-audio source"
+  },
+  {
+   "clip": "T07",
+   "step": "TS-04 5.1 downmix"
+  },
+  {
+   "break": [
+    "T09",
+    "T12",
+    "T10"
+   ],
+   "step": "TS-06/TS-07 break 3, three ads"
+  },
+  {
+   "clip": "T08",
+   "step": "TS-05 QC trap on air"
+  },
+  {
+   "clip": "T15",
+   "step": "TS-09 long-form play"
+  },
+  {
+   "clip": "T02",
+   "step": "TS-03 end-of-run marker"
+  },
+  {
+   "clip": "T01",
+   "step": "TS-03 end-of-run bars"
+  }
+ ]
+}
