@@ -47,7 +47,7 @@ class PathProbe:
         self.log = collections.deque(maxlen=30)
 
     def url_args(self):
-        return ["-I", "srt", "--caller", f"{self.name}:9000", "--transtype", "live"]
+        return ["-I", "srt", "--caller", f"{self.name}:9000", "--transtype", "live", "--latency", "500"]
 
     def run(self):
         while True:
