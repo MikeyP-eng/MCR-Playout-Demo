@@ -11,7 +11,7 @@ PATH_NAME="${PATH_NAME:-mezz-a}"
 while true; do
   echo "mezz sender ${PATH_NAME}: udp:5000 -> SCTE-35 inject -> SRT listener :9000"
   tsp --realtime \
-    -I ip 5000 --receive-timeout 10000 \
+    -I ip 5000 --receive-timeout 10000 --buffer-size 8388608 \
     -P pmt --service 1 --add-pid 0x01F5/0x86 --add-registration 0x43554549 \
     -P spliceinject --service 1 --pid 0x01F5 --udp 5001 \
     -O srt --listener 9000 --multiple --transtype live

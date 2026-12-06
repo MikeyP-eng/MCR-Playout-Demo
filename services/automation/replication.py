@@ -40,7 +40,9 @@ class Replicator:
     def state(self):
         return {"region": self.region, "role": self.role, "epoch": self.epoch,
                 "data_version": self.store.get_meta("data_version", 0),
-                "peer": self.peer, "peer_ok": time.time() - self.last_peer_ok < 5,
+                # only a summary of the peer: its own state embeds ours, so nesting would grow forever
+                "peer": {k: (self.peer or {}).get(k) for k in ("region", "role", "epoch", "data_version")},
+                "peer_ok": time.time() - self.last_peer_ok < 5,
                 "events": self.events[-10:]}
 
     def is_leader(self):

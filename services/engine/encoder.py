@@ -41,8 +41,9 @@ def build_cmd(render_fps, afd, hls_dir):
     hls_opts = ("hls_time=2:hls_list_size=30:hls_flags=delete_segments+program_date_time+independent_segments+temp_file")
     # CBR mezzanine with null-packet stuffing: broadcast practice, and TSDuck's
     # spliceinject replaces null packets with the SCTE-35 sections.
-    muxrate = env("MEZZ_MUXRATE", "6500000")
-    tee = [f"[f=mpegts:onfail=ignore:mpegts_service_id=1:muxrate={muxrate}]{t}?pkt_size=1316" for t in mezz_targets]
+    muxrate = env("MEZZ_MUXRATE", "7000000")
+    tee = [f"[f=mpegts:onfail=ignore:mpegts_service_id=1:muxrate={muxrate}:max_delay=1500000]{t}?pkt_size=1316"
+           for t in mezz_targets]
     tee.append(f"[f=hls:onfail=ignore:{hls_opts}:hls_segment_filename={hls_dir}/720p/seg_%d.ts]{hls_dir}/720p/index.m3u8")
     x264_common = ["-preset", preset, "-g", str(G), "-keyint_min", str(G), "-sc_threshold", "0", "-bf", "0"]
     return [
@@ -53,7 +54,7 @@ def build_cmd(render_fps, afd, hls_dir):
         "-filter_complex", fc,
         # main: 720 rendition shared by mezzanine and HLS top rung
         "-map", "[vm]", "-map", "[a1]", "-c:v", "libx264", *x264_common, *ilflags,
-        "-b:v", mezz_bitrate, "-maxrate", mezz_bitrate, "-bufsize", mezz_bitrate,
+        "-b:v", mezz_bitrate, "-maxrate", mezz_bitrate, "-bufsize", env("MEZZ_BUFSIZE", "2500k"),
         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-f", "tee", "-use_fifo", "1", "|".join(tee),
         # low rung
         "-map", "[vl]", "-map", "[a2]", "-c:v", "libx264", *x264_common, "-b:v", "800k", "-maxrate", "800k",
