@@ -401,7 +401,7 @@ class Engine:
         threading.Thread(target=self.playlist.loop, daemon=True).start()
         threading.Thread(target=self.asrun.loop, daemon=True).start()
         # let the first playlist arrive (or use cache), then start on an even second
-        for _ in range(20):
+        for _ in range(120):
             if self.playlist.items:
                 break
             time.sleep(0.5)

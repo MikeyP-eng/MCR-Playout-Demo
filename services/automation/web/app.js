@@ -132,7 +132,7 @@ $('#upForm').onsubmit = async (e) => {
 async function refreshAsrun() {
   const rows = await api('/api/asrun');
   $('#asrunTbl tbody').innerHTML = rows.slice(-300).reverse().map((r) => {
-    const dev = r.planned_start ? (r.ts - r.planned_start) : null;
+    const dev = r.planned_start && (r.event === 'start' || r.event === 'scte35_out') ? (r.ts - r.planned_start) : null;
     const devTxt = dev === null ? '' : (Math.abs(dev) < 0.001 ? '0.000' : dev.toFixed(3));
     return `<tr><td>${fmtT(r.ts)}.${String(Math.round((r.ts % 1) * 1000)).padStart(3, '0')}</td><td>${r.event}</td><td>${esc(r.title)}</td><td>${r.kind || ''}</td>
       <td>${r.planned_start ? fmtT(r.planned_start) : ''}</td><td>${devTxt}</td><td class="small muted">${esc(JSON.stringify(r.detail)).slice(0, 120)}</td></tr>`; }).join('');

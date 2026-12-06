@@ -35,3 +35,4 @@ tr.past td { opacity:.5; }
 .ok { background:#123020; border:1px solid var(--green); padding:6px 10px; border-radius:6px; margin-bottom:6px; }
 pre { font-size:11px; max-height:300px; overflow:auto; background:#0e1420; padding:8px; border-radius:6px; }
 .kv { display:grid; grid-template-columns: 140px 1fr; gap:2px 10px; font-size:13px; }
+a { color: var(--accent); }

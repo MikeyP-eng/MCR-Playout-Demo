@@ -360,7 +360,7 @@ def asrun_csv(day: str | None = None):
         w.writerow([time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(r["ts"])) + f".{int(r['ts'] % 1 * 1000):03d}Z",
                     r["event"], r["title"], r["kind"],
                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ps)) if ps else "",
-                    f"{r['ts'] - ps:.3f}" if ps else "", r["duration"], r["media_id"], r["item_id"],
+                    f"{r['ts'] - ps:.3f}" if ps and r["event"] in ("start", "scte35_out") else "", r["duration"], r["media_id"], r["item_id"],
                     json.dumps(r["detail"])])
     return PlainTextResponse(buf.getvalue(), media_type="text/csv",
                              headers={"content-disposition": f"attachment; filename=asrun-{day or scheduler.today()}.csv"})
