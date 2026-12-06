@@ -109,7 +109,7 @@ def t04(p):  # programme B, SD 4:3 PAL interlaced MPEG-2 PS
 
 
 def t05(p):  # programme C, vertical 9:16 VP9/Opus WebM
-    vf = overlay("T05", "Test Programme C", "WebM, VP9 1080x1920 (9:16) 30p, Opus", "Vertical source: scale + side pads", 1920, 30)
+    vf = overlay("T05", "Test Programme C", "WebM, VP9 1080x1920 (9:16) 30p, Opus", "Vertical source: scale + side pads", 608, 30)
     run(["-f", "lavfi", "-i", "gradients=s=1080x1920:r=30:speed=0.03", "-f", "lavfi", "-i", beep_audio(45, hz=660),
          "-t", "45", "-vf", vf + ",format=yuv420p", "-c:v", "libvpx-vp9", "-b:v", "1M", "-deadline", "realtime", "-cpu-used", "8",
          "-c:a", "libopus", "-b:a", "96k", p])
