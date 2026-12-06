@@ -45,7 +45,8 @@ cd MCR-Playout-Demo
 
 The first start builds the image and generates demo media (5 to 15 minutes).
 Later starts take seconds. When it prints **On air**, open
-**http://localhost:8080** in Chrome.
+**http://localhost:8080** in Chrome (if that doesn't load, use
+**http://penguin.linux.test:8080**).
 
 **5. Check it:** `./scripts/check.sh` prints PASS/FAIL for each part of the chain.
 
