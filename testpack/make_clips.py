@@ -79,11 +79,11 @@ def build(c):
 
 # ------------------------------------------------------------------ the clips
 def t01(p):  # bars and tone, MPEG-2 1080i25 in MXF OP1a, PCM audio
-    vf = overlay("T01", "Bars and tone", "MXF OP1a, MPEG-2 1920x1080i25 TFF, PCM 48k -20 dBFS", "Line-up: interlaced MXF ingest", 1080, 25, sync=False)
+    vf = overlay("T01", "Bars and tone", "MXF OP1a, MPEG-2 1920x1080i25 TFF, PCM 16-bit 48k -20 dBFS", "Line-up: interlaced MXF ingest", 1080, 25, sync=False)
     run(["-f", "lavfi", "-i", "smptehdbars=s=1920x1080:r=25", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
          "-t", "20", "-vf", vf + ",format=yuv422p,setfield=tff", "-af", "volume=-17dB,pan=stereo|c0=c0|c1=c0",
-         "-c:v", "mpeg2video", "-b:v", "3M", "-maxrate", "3M", "-bufsize", "2M", "-flags", "+ilme+ildct", "-top", "1", "-g", "12",
-         "-c:a", "pcm_s24le", "-f", "mxf", p])
+         "-c:v", "mpeg2video", "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "1M", "-flags", "+ilme+ildct", "-top", "1", "-g", "12",
+         "-c:a", "pcm_s16le", "-f", "mxf", p])
 
 
 def t02(p):  # 10 s countdown leader with a beep each second
@@ -104,7 +104,7 @@ def t04(p):  # programme B, SD 4:3 PAL interlaced MPEG-2 PS
     vf = overlay("T04", "Test Programme B (SD 4:3)", "MPEG-PS, MPEG-2 720x576i25 4:3, MP2", "SD upscale + pillarbox", 576, 25)
     run(["-f", "lavfi", "-i", "smptebars=s=720x576:r=25", "-f", "lavfi", "-i", beep_audio(60, hz=800),
          "-t", "60", "-vf", vf + ",format=yuv420p,setsar=16/15,setfield=tff", "-aspect", "4:3",
-         "-c:v", "mpeg2video", "-b:v", "1500k", "-flags", "+ilme+ildct", "-top", "1", "-g", "12",
+         "-c:v", "mpeg2video", "-b:v", "800k", "-maxrate", "800k", "-bufsize", "500k", "-flags", "+ilme+ildct", "-top", "1", "-g", "12",
          "-c:a", "mp2", "-b:a", "192k", "-ar", "48000", "-f", "dvd", p])
 
 

@@ -16,7 +16,7 @@ or after that channel time), `--repeat N`, `--upload-only`, `--base URL`.
 
 | ID | File | Source format | Kind | Length | Tests |
 |---|---|---|---|---|---|
-| T01 | T01_bars_tone_1080i25.mxf | MXF OP1a, MPEG-2 1080i25 TFF, PCM 24-bit, 1 kHz -20 dBFS | filler | 20 s | line-up, interlaced MXF ingest |
+| T01 | T01_bars_tone_1080i25.mxf | MXF OP1a, MPEG-2 1080i25 TFF, PCM 16-bit, 1 kHz -20 dBFS | filler | 20 s | line-up, interlaced MXF ingest |
 | T02 | T02_countdown_10s_720p25.mp4 | H.264 720p25, AAC | filler | 10 s | start accuracy (beep + flash each second) |
 | T03 | T03_programme_A_1080p2997.mov | QuickTime H.264 1080p29.97 | program | 120 s | 29.97 to 25 conversion, A/V sync pip |
 | T04 | T04_programme_B_SD_4x3_576i.mpg | MPEG-PS, MPEG-2 720x576i 4:3, MP2 | program | 60 s | SD upscale, pillarbox |
