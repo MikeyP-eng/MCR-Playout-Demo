@@ -1,0 +1,486 @@
+"""STAND-IN PLAYOUT ENGINE (demo only).
+
+This is NOT Brane's in-house engine. It stands in for it so the rest of the
+system (automation, GUI, EPG, as-run, ad stitching, monitoring) can be built and
+shown end to end. It honours the same contract the real engine must meet:
+  * pulls absolute-timed playlists from the automation (leader region) and keeps
+    a local cache, so it airs for 24 h+ with both automation regions down;
+  * frame-accurate switching on the schedule clock, preloading the next item;
+  * live take / return with join-in-progress, scheduled live windows;
+  * SCTE-35 cue-out on ad breaks (mezzanine TS via TSDuck + HLS manifests);
+  * progressive graphics (logo, clock, lower third), interlace only at encode;
+  * as-run events with planned vs actual time, store-and-forward when offline.
+At deployment it is replaced by the in-house engine feeding MediaLive."""
+import bisect
+import json
+import logging
+import os
+import socket
+import threading
+import time
+import uuid
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+
+from services.common import config, scte35
+from services.common.config import env
+from .encoder import Encoder
+from .graphics import Graphics, black, slate
+from .sources import file_source, live_source
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+log = logging.getLogger("engine")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+W, H = config.WIDTH, config.HEIGHT
+R = config.FPS * (2 if config.SCAN == "interlaced" else 1)    # render rate
+GOP_FRAMES = R * config.GOP_SECONDS
+SILENCE = bytes(48000 // R * 4)
+MEDIA_DIR = env("MEDIA_DIR", "/media")
+CACHE_DIR = env("CACHE_DIR", "/cache")
+HLS_DIR = env("HLS_DIR", "/hls/live")
+AUTOMATION_URLS = [u for u in env("AUTOMATION_URLS", "http://automation-a:8000,http://automation-b:8000").split(",") if u]
+STITCHER_URL = env("STITCHER_URL", "http://stitcher:8300")
+SCTE_TARGETS = [t for t in env("SCTE_TARGETS", "mezz-a:5001,mezz-b:5001").split(",") if t]
+LIVE_URL = env("LIVE_URL_TEMPLATE", "rtsp://mediamtx:8554/{path}")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+
+# ------------------------------------------------------------------ playlist cache
+class PlaylistCache:
+    """Pulls the playlist from the leader region; falls back to the local cache file."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items, self.starts = [], []
+        self.source = "none"
+        self.epoch = 0
+        self.last_ok = 0.0
+        self.regions = {}
+        path = f"{CACHE_DIR}/playlist.json"
+        if os.path.exists(path):
+            try:
+                self._load(json.load(open(path)), "cache")
+                log.info("loaded cached playlist (%d items)", len(self.items))
+            except Exception as e:
+                log.warning("cache unreadable: %s", e)
+
+    def _load(self, pl, source):
+        items = sorted(pl["items"], key=lambda i: i["start"])
+        with self.lock:
+            self.items = items
+            self.starts = [i["start"] for i in items]
+            self.source = source
+            self.epoch = pl.get("epoch", 0)
+
+    def fetch_once(self):
+        best = None
+        for url in AUTOMATION_URLS:
+            try:
+                h = httpx.get(f"{url}/api/health", timeout=2).json()
+                self.regions[h["region"]] = {"role": h["role"], "epoch": h["epoch"], "ok": True, "url": url}
+                if h["role"] == "leader" and (best is None or h["epoch"] > best[1]["epoch"]):
+                    best = (url, h)
+            except Exception:
+                for k, v in self.regions.items():
+                    if v.get("url") == url:
+                        v["ok"] = False
+        if not best:
+            if self.source not in ("cache",) and time.time() - self.last_ok > 15:
+                log.warning("no automation leader reachable: airing from local cache")
+                self.source = "cache"
+            return None
+        url, h = best
+        pl = httpx.get(f"{url}/api/playlist", timeout=5).json()
+        tmp = f"{CACHE_DIR}/playlist.json.tmp"
+        json.dump(pl, open(tmp, "w"))
+        os.replace(tmp, f"{CACHE_DIR}/playlist.json")
+        self._load(pl, f"region {h['region']}")
+        self.last_ok = time.time()
+        return url
+
+    def loop(self):
+        while True:
+            try:
+                self.fetch_once()
+            except Exception as e:
+                log.warning("playlist fetch failed: %s", e)
+            time.sleep(5)
+
+    def at(self, t):
+        with self.lock:
+            i = bisect.bisect_right(self.starts, t) - 1
+            if i >= 0 and t < self.items[i]["start"] + self.items[i]["slot"]:
+                return self.items[i]
+            return None
+
+    def next_after(self, t):
+        with self.lock:
+            i = bisect.bisect_right(self.starts, t)
+            return self.items[i] if i < len(self.items) else None
+
+    def cached_until(self):
+        with self.lock:
+            return self.items[-1]["start"] + self.items[-1]["slot"] if self.items else 0
+
+    def ads(self):
+        with self.lock:
+            seen, out = set(), []
+            for i in self.items:
+                if i.get("role") == "ad" and i.get("filename") and i["media_id"] not in seen:
+                    seen.add(i["media_id"])
+                    out.append(i)
+            return out
+
+
+# ------------------------------------------------------------------ as-run (store and forward)
+class AsRun:
+    def __init__(self, playlist):
+        self.q = []
+        self.lock = threading.Lock()
+        self.playlist = playlist
+        self.spool = f"{CACHE_DIR}/asrun-spool.jsonl"
+        self.recent = []
+        if os.path.exists(self.spool):
+            self.q = [json.loads(l) for l in open(self.spool) if l.strip()]
+
+    def log(self, event, item=None, ts=None, **detail):
+        e = {"id": uuid.uuid4().hex, "ts": ts or time.time(), "event": event, "detail": detail}
+        if item:
+            e.update(item_id=item.get("id"), title=item.get("title"), media_id=item.get("media_id"),
+                     kind=item.get("role"), planned_start=item.get("start"), duration=item.get("slot"))
+        with self.lock:
+            self.q.append(e)
+            self.recent = (self.recent + [e])[-30:]
+            with open(self.spool, "a") as f:
+                f.write(json.dumps(e) + "\n")
+
+    def loop(self):
+        while True:
+            time.sleep(2)
+            with self.lock:
+                batch = list(self.q)
+            if not batch:
+                continue
+            for url in AUTOMATION_URLS:
+                try:
+                    r = httpx.post(f"{url}/api/asrun", json=batch, timeout=5)
+                    if r.status_code == 200:
+                        with self.lock:
+                            self.q = self.q[len(batch):]
+                            with open(self.spool, "w") as f:
+                                for e in self.q:
+                                    f.write(json.dumps(e) + "\n")
+                        break
+                except Exception:
+                    continue
+
+
+# ------------------------------------------------------------------ the engine
+class Engine:
+    def __init__(self):
+        self.playlist = PlaylistCache()
+        self.asrun = AsRun(self.playlist)
+        self.graphics = Graphics(W, H, config.CHANNEL_NAME, env("STANDIN_BUG", "true") == "true")
+        self.black = black(W, H)
+        self.slates = {}
+        self.cur_key = None
+        self.cur_item = None
+        self.cur_src = None
+        self.preload = {}
+        self.last_frame = self.black
+        self.override = None          # {"kind": "live"|"break", ...}
+        self.pending_break = None
+        self.lock = threading.Lock()
+        self.frame_no = 0
+        self.t0 = 0.0
+        self.late = 0
+        self.max_lag = 0.0
+        self.scte_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.event_id = int(time.time()) & 0x3FFFFFFF
+        self.started = time.time()
+        self.encoder = None
+
+    # ---------------- helpers
+    def slate(self, title, sub=""):
+        k = (title, sub)
+        if k not in self.slates:
+            self.slates[k] = slate(W, H, title, sub)
+        return self.slates[k]
+
+    def _open(self, item, t):
+        offset = max(0.0, t - item["start"])
+        if item["kind"] == "live":
+            return live_source(LIVE_URL.format(path=item.get("live_path", "live1")), W, H, R, label=f"live:{item.get('live_path')}")
+        if not item.get("filename"):
+            return None
+        path = os.path.join(MEDIA_DIR, item["filename"])
+        if not os.path.exists(path):
+            return None
+        return file_source(path, offset, W, H, R, label=item["title"])
+
+    def _close(self, src):
+        if src:
+            threading.Thread(target=src.close, daemon=True).start()
+
+    def cue_out(self, duration, t, item=None, reason="scheduled"):
+        self.event_id = (self.event_id + 1) & 0xFFFFFFFF
+        eid = self.event_id
+        xml = scte35.tsduck_xml(eid, True, duration).encode()
+        for target in SCTE_TARGETS:
+            host, port = target.rsplit(":", 1)
+            try:
+                self.scte_sock.sendto(xml, (host, int(port)))
+            except OSError as e:
+                log.warning("SCTE-35 to %s failed: %s", target, e)
+        sec = scte35.splice_insert(eid, True, duration)
+
+        def notify():
+            try:
+                httpx.post(f"{STITCHER_URL}/breaks", json={"id": eid, "start": t, "duration": duration,
+                                                           "scte35": scte35.to_base64(sec)}, timeout=3)
+            except Exception as e:
+                log.warning("stitcher notify failed: %s", e)
+        threading.Thread(target=notify, daemon=True).start()
+        self.asrun.log("scte35_out", item, ts=t, splice_event_id=eid, duration=duration, reason=reason,
+                       scte35=scte35.to_base64(sec))
+
+    # ---------------- operator commands
+    def take_live(self, path):
+        with self.lock:
+            self.override = {"kind": "live", "path": path, "since": time.time()}
+        return {"ok": True, "mode": "live", "path": path}
+
+    def return_to_schedule(self):
+        with self.lock:
+            self.override = None
+        return {"ok": True, "mode": "schedule"}
+
+    def break_now(self, seconds):
+        seconds = max(config.GOP_SECONDS, int(seconds) // config.GOP_SECONDS * config.GOP_SECONDS)
+        with self.lock:
+            # start on the next GOP boundary so HLS segments and splice points line up
+            start_frame = ((self.frame_no // GOP_FRAMES) + 1) * GOP_FRAMES
+            self.pending_break = {"start_frame": start_frame, "seconds": seconds}
+            ads = self.playlist.ads()
+            if ads and "__break0" not in self.preload:
+                self.preload["__break0"] = file_source(os.path.join(MEDIA_DIR, ads[0]["filename"]), 0, W, H, R,
+                                                       label=ads[0]["title"])
+        return {"ok": True, "starts_in": (start_frame - self.frame_no) / R, "seconds": seconds}
+
+    # ---------------- target selection
+    def _target(self, t):
+        ov = self.override
+        if self.pending_break and self.frame_no >= self.pending_break["start_frame"]:
+            pb = self.pending_break
+            self.pending_break = None
+            ads = self.playlist.ads()
+            self.override = ov = {"kind": "break", "until": t + pb["seconds"], "start": t, "seconds": pb["seconds"],
+                                  "ads": ads, "idx": 0, "id": uuid.uuid4().hex[:8], "seg_start": t}
+            self.cue_out(pb["seconds"], t, {"id": ov["id"], "title": "Operator break", "role": "break",
+                                            "start": t, "slot": pb["seconds"]}, reason="operator")
+        if ov and ov["kind"] == "break":
+            if t >= ov["until"]:
+                self.override = ov = None
+            else:
+                return ("break", ov["id"], ov["idx"]), None
+        if ov and ov["kind"] == "live":
+            return ("live", ov["path"]), None
+        item = self.playlist.at(t)
+        if item is None:
+            return ("gap",), None
+        return ("item", item["id"]), item
+
+    def _switch(self, key, item, t):
+        prev_item, prev_src = self.cur_item, self.cur_src
+        if prev_item:
+            self.asrun.log("end", prev_item, ts=t, frames=prev_src.frames_out if prev_src else 0)
+        src = None
+        if key[0] == "item":
+            src = self.preload.pop(item["id"], None) or self._open(item, t)
+            deviation = t - item["start"]
+            self.asrun.log("start", item, ts=t, deviation=round(deviation, 3),
+                           source=self.playlist.source, joined_in_progress=deviation > 1 / R + 0.001)
+            if item.get("break_duration") and abs(deviation) < 1:
+                self.cue_out(item["break_duration"], t, item)
+        elif key[0] == "live":
+            src = live_source(LIVE_URL.format(path=key[1]), W, H, R, label=f"live:{key[1]}")
+            item = {"id": f"live-{key[1]}", "title": f"Live take: {key[1]}", "role": "live", "start": t, "slot": None}
+            self.asrun.log("start", item, ts=t, operator=True)
+        elif key[0] == "break":
+            ov = self.override
+            ads = ov["ads"]
+            if ads:
+                ad = ads[(ov["idx"]) % len(ads)]
+                src = (self.preload.pop("__break0", None) if ov["idx"] == 0 else None) or \
+                    file_source(os.path.join(MEDIA_DIR, ad["filename"]), 0, W, H, R, label=ad["title"])
+                item = {**ad, "id": f"{ov['id']}-{ov['idx']}", "start": t, "slot": ad["slot"]}
+                ov["ad_end"] = t + ad["slot"]
+            else:
+                item = {"id": ov["id"], "title": "Break (no ads)", "role": "ad", "start": t, "slot": ov["seconds"]}
+                ov["ad_end"] = ov["until"]
+            self.asrun.log("start", item, ts=t, operator_break=True)
+        else:
+            item = None
+            self.asrun.log("gap", None, ts=t)
+        self._close(prev_src)
+        self.cur_key, self.cur_item, self.cur_src = key, item, src
+
+    def _preload(self, t):
+        nxt = self.playlist.next_after(t)
+        if nxt and nxt["start"] - t < 2.5 and nxt["id"] not in self.preload and not self.override:
+            src = self._open(nxt, nxt["start"])
+            if src:
+                self.preload[nxt["id"]] = src
+        for k in list(self.preload):
+            if k == "__break0":
+                continue
+            it = self.playlist.at(t + 3)
+            if (not it or it["id"] != k) and (not nxt or nxt["id"] != k):
+                self._close(self.preload.pop(k))
+
+    # ---------------- frame pump
+    def _frame(self, t):
+        key, item = self._target(t)
+        # break override: advance to the next ad when the current one's slot ends
+        if key[0] == "break" and self.cur_key and self.cur_key[0] == "break" and self.cur_key[1] == key[1]:
+            ov = self.override
+            if t >= ov.get("ad_end", 0):
+                ov["idx"] += 1
+                key = ("break", ov["id"], ov["idx"])
+        if key != self.cur_key:
+            self._switch(key, item, t)
+        self._preload(t)
+        src = self.cur_src
+        v = a = None
+        live = key[0] == "live" or (self.cur_item or {}).get("role") == "live"
+        if src is not None:
+            # first frame of a file: allow the decoder time to start (the loop catches up after)
+            wait = 0.0 if src.live else (0.3 if src.frames_out == 0 else 0.03)
+            v, a = src.get(wait=wait)
+            if v is None and src.live and not src.alive() and time.time() - src.started > 5:
+                # live feed down: retry the connection every 5 s, slate meanwhile
+                self._close(src)
+                self.cur_src = src = live_source(src_url(key, self.cur_item), W, H, R, label="live-retry")
+        if v is None:
+            if src is None:
+                v = self.slate("Off schedule" if key[0] == "gap" else "Media unavailable",
+                               config.CHANNEL_NAME)
+            elif src.live:
+                v = self.last_frame if time.time() - src.started < 3 and src.frames_out else \
+                    self.slate("Live source unavailable", "Waiting for the SRT feed")
+            elif src.finished():
+                v = self.black  # clip shorter than its slot: pad with black
+            else:
+                v = self.last_frame  # decoder briefly late: repeat the last frame
+        self.last_frame = v
+        frame = bytearray(v)
+        self.graphics.apply(frame, t, live)
+        return bytes(frame), a or SILENCE
+
+    def run(self):
+        threading.Thread(target=self.playlist.loop, daemon=True).start()
+        threading.Thread(target=self.asrun.loop, daemon=True).start()
+        # let the first playlist arrive (or use cache), then start on an even second
+        for _ in range(20):
+            if self.playlist.items:
+                break
+            time.sleep(0.5)
+        self.encoder = Encoder(R, HLS_DIR)
+        now = time.time()
+        self.t0 = (int(now) // config.GOP_SECONDS + 1) * config.GOP_SECONDS
+        self.encoder.write_epoch(self.t0, R)
+        time.sleep(max(0.0, self.t0 - time.time()))
+        self.asrun.log("engine_start", None, ts=self.t0, scan=config.SCAN, fps=config.FPS, standin=True)
+        log.info("on air at %.3f (%dx%d, %d fps render, scan=%s)", self.t0, W, H, R, config.SCAN)
+        while True:
+            t = self.t0 + self.frame_no / R
+            with self.lock:
+                v, a = self._frame(t)
+            try:
+                self.encoder.write(v, a)
+            except BrokenPipeError:
+                log.error("encoder died; exiting so the container restarts")
+                os._exit(1)
+            self.frame_no += 1
+            nxt = self.t0 + self.frame_no / R
+            lag = time.time() - nxt
+            if lag > 0.1:
+                self.late += 1
+                self.max_lag = max(self.max_lag, lag)
+            else:
+                time.sleep(max(0.0, -lag))
+
+    def status(self):
+        now = time.time()
+        it = self.cur_item or {}
+        nxt = self.playlist.next_after(now)
+        return {
+            "engine": "stand-in (ffmpeg); not the in-house engine",
+            "standin": True,
+            "time": now,
+            "mode": (self.override or {}).get("kind", "schedule"),
+            "on_air": {k: it.get(k) for k in ("id", "title", "role", "start", "slot", "media_id")} if it else None,
+            "next": {k: nxt.get(k) for k in ("id", "title", "role", "start", "slot")} if nxt else None,
+            "playlist_source": self.playlist.source,
+            "playlist_epoch": self.playlist.epoch,
+            "regions": self.playlist.regions,
+            "cached_until": self.playlist.cached_until(),
+            "frame_no": self.frame_no,
+            "behind_s": round(now - (self.t0 + self.frame_no / R), 3) if self.t0 else None,
+            "late_frames": self.late,
+            "max_lag_s": round(self.max_lag, 3),
+            "render_fps": R, "scan": config.SCAN, "resolution": f"{W}x{H}",
+            "encoder_alive": self.encoder.alive() if self.encoder else False,
+            "graphics": self.graphics.state,
+            "pending_break": self.pending_break,
+            "recent_asrun": self.asrun.recent[-10:],
+            "asrun_spooled": len(self.asrun.q),
+            "uptime": now - self.started,
+        }
+
+
+def src_url(key, item):
+    path = key[1] if key[0] == "live" else (item or {}).get("live_path", "live1")
+    return LIVE_URL.format(path=path)
+
+
+engine = Engine()
+api = FastAPI(title="Stand-in playout engine")
+
+
+@api.get("/status")
+def status():
+    return engine.status()
+
+
+@api.post("/take_live")
+def take_live(body: dict):
+    return engine.take_live(body.get("path", "live1"))
+
+
+@api.post("/return")
+def ret():
+    return engine.return_to_schedule()
+
+
+@api.post("/graphics")
+def graphics(body: dict):
+    return engine.graphics.set(body)
+
+
+@api.post("/break")
+def brk(body: dict):
+    return engine.break_now(int(body.get("seconds", 30)))
+
+
+def main():
+    threading.Thread(target=lambda: uvicorn.run(api, host="0.0.0.0", port=8100, log_level="warning"),
+                     daemon=True).start()
+    engine.run()
+
+
+if __name__ == "__main__":
+    main()

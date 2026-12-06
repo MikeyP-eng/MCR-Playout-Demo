@@ -1,0 +1,141 @@
+# MCR Cloud Playout - local demo. Start with:  docker compose up -d --build
+# Then open http://localhost:8080
+#
+# Everything here is free and open source. Service -> AWS deployment mapping:
+#   automation-a/b  -> same code on ECS/Fargate in two regions (DynamoDB global tables)
+#   engine          -> STAND-IN for Brane's in-house engine (feeds MediaLive)
+#   mezz-a/b        -> MediaConnect flows (dual SRT paths)
+#   mediamtx        -> live SRT/RTMP ingest gateway (MediaConnect / MediaLive input)
+#   stitcher        -> MediaTailor (+ MediaPackage manifest cues)
+#   nginx           -> CloudFront + ALB
+#   monitor         -> CloudWatch + independent probes
+
+x-app: &app
+  image: mcr-demo/app:latest
+  build: .
+  restart: unless-stopped
+  environment: &env
+    TZ: ${TZ:-America/New_York}
+    VIDEO_WIDTH: ${VIDEO_WIDTH:-1280}
+    VIDEO_HEIGHT: ${VIDEO_HEIGHT:-720}
+    VIDEO_FPS: ${VIDEO_FPS:-25}
+    VIDEO_SCAN: ${VIDEO_SCAN:-progressive}
+
+services:
+  mediagen:
+    <<: *app
+    restart: "no"
+    command: ["python3", "-m", "services.mediagen.generate"]
+    environment:
+      <<: *env
+      PROGRAM_SECONDS: ${PROGRAM_SECONDS:-120}
+    volumes: [media:/media]
+
+  mediamtx:
+    image: bluenviron/mediamtx:1
+    restart: unless-stopped
+    ports:
+      - "8890:8890/udp"   # SRT (OBS: srt://localhost:8890?streamid=publish:live1)
+      - "1935:1935"       # RTMP (OBS: rtmp://localhost/live1)
+      - "8554:8554"       # RTSP
+
+  automation-a:
+    <<: *app
+    command: ["python3", "-m", "uvicorn", "services.automation.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *env
+      REGION: A
+      PREFERRED_LEADER: "true"
+      PEER_URL: http://automation-b:8000
+      ENGINE_URL: http://engine:8100
+    volumes: [media:/media, data-a:/data]
+    depends_on:
+      mediagen: { condition: service_completed_successfully }
+
+  automation-b:
+    <<: *app
+    command: ["python3", "-m", "uvicorn", "services.automation.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *env
+      REGION: B
+      PREFERRED_LEADER: "false"
+      PEER_URL: http://automation-a:8000
+      ENGINE_URL: http://engine:8100
+    volumes: [media:/media, data-b:/data]
+    depends_on:
+      mediagen: { condition: service_completed_successfully }
+
+  mezz-a:
+    <<: *app
+    command: ["sh", "/app/services/mezz/sender.sh"]
+    environment: { PATH_NAME: mezz-a }
+
+  mezz-b:
+    <<: *app
+    command: ["sh", "/app/services/mezz/sender.sh"]
+    environment: { PATH_NAME: mezz-b }
+
+  engine:
+    <<: *app
+    command: ["python3", "-m", "services.engine.engine"]
+    environment:
+      <<: *env
+      X264_PRESET: ${X264_PRESET:-veryfast}
+      STANDIN_BUG: "true"
+    volumes: [media:/media:ro, cache:/cache, hls:/hls]
+    depends_on:
+      mediagen: { condition: service_completed_successfully }
+      mezz-a: { condition: service_started }
+      mezz-b: { condition: service_started }
+      stitcher: { condition: service_started }
+
+  stitcher:
+    <<: *app
+    command: ["python3", "-m", "uvicorn", "services.stitcher.stitcher:app", "--host", "0.0.0.0", "--port", "8300"]
+    volumes: [hls:/hls:ro, media:/media:ro, ads:/ads, stitcher-data:/data]
+    depends_on:
+      mediagen: { condition: service_completed_successfully }
+
+  monitor:
+    <<: *app
+    command: ["python3", "-m", "uvicorn", "services.monitor.monitor:app", "--host", "0.0.0.0", "--port", "8200"]
+    volumes: [hls:/hls:ro]
+    depends_on: [mezz-a, mezz-b]
+
+  live-sim:
+    # Simulated studio feed over SRT, so take-live works without OBS.
+    # Stop it (docker compose stop live-sim) and publish from OBS instead.
+    <<: *app
+    command:
+      - sh
+      - -c
+      - >
+        while true; do
+        ffmpeg -nostdin -loglevel error -re
+        -f lavfi -i "testsrc=s=640x360:r=25"
+        -f lavfi -i "sine=frequency=220:sample_rate=48000"
+        -vf "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='LIVE STUDIO (simulated SRT feed) %{localtime}':fontsize=22:fontcolor=white:box=1:boxcolor=red@0.7:x=20:y=20"
+        -c:v libx264 -preset ultrafast -tune zerolatency -g 25 -b:v 1M -c:a aac -b:a 96k
+        -f mpegts "srt://mediamtx:8890?streamid=publish:live1&pkt_size=1316";
+        sleep 3; done
+    environment: { TZ: "${TZ:-America/New_York}" }
+    depends_on: [mediamtx]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["8080:80"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - hls:/hls:ro
+      - ads:/ads:ro
+    depends_on: [automation-a, automation-b, stitcher, engine, monitor]
+
+volumes:
+  media: {}
+  cache: {}
+  hls: {}
+  ads: {}
+  data-a: {}
+  data-b: {}
+  stitcher-data: {}

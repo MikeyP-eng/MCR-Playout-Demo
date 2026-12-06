@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCR Cloud Playout - demo</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/hls.min.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">MCR Cloud Playout <span class="muted">local demo</span></div>
+  <nav id="tabs">
+    <button data-tab="onair" class="active">On air</button>
+    <button data-tab="schedule">Schedule</button>
+    <button data-tab="media">Media</button>
+    <button data-tab="asrun">As-run</button>
+    <button data-tab="epg">EPG</button>
+    <button data-tab="status">Status <span id="alarmBadge" class="badge hidden">0</span></button>
+  </nav>
+  <div id="clock" class="clock"></div>
+</header>
+<div class="standin">Playout engine in this demo is a <b>stand-in</b> (ffmpeg), not the in-house engine. Scheduler, GUI, EPG, as-run and ad logic are the real code.</div>
+
+<main>
+<!-- ON AIR -->
+<section id="onair" class="tab active">
+  <div class="grid2">
+    <div class="card">
+      <div class="row between">
+        <h3>Preview</h3>
+        <select id="streamSel">
+          <option value="/hls/master.m3u8">Origin HLS</option>
+          <option value="/cue/master.m3u8">HLS + SCTE-35 cues</option>
+          <option value="/ssai/master.m3u8">Viewer HLS with ad insertion</option>
+        </select>
+      </div>
+      <video id="player" controls muted playsinline></video>
+      <div class="muted small" id="playerInfo">Starts muted; click the speaker to hear audio.</div>
+    </div>
+    <div class="card">
+      <h3>On air</h3>
+      <div id="nowBox" class="now"></div>
+      <div id="nextBox" class="next"></div>
+      <div class="row wrap">
+        <input id="livePath" value="live1" size="8" title="SRT/RTMP path published to MediaMTX">
+        <button class="danger" onclick="ctl('take_live',{path:val('livePath')})">Take live</button>
+        <button onclick="ctl('return')">Return to schedule</button>
+      </div>
+      <div class="row wrap">
+        <button onclick="ctl('break',{seconds:30})">Ad break now 30 s</button>
+        <button onclick="ctl('break',{seconds:60})">Ad break now 60 s</button>
+      </div>
+      <h4>Graphics</h4>
+      <div class="row wrap">
+        <label><input type="checkbox" id="gLogo" onchange="ctl('graphics',{logo:this.checked})"> Logo</label>
+        <label><input type="checkbox" id="gClock" onchange="ctl('graphics',{clock:this.checked})"> Clock</label>
+      </div>
+      <div class="row wrap">
+        <input id="ltTitle" placeholder="Lower third title" size="18">
+        <input id="ltSub" placeholder="Subtitle" size="14">
+        <button onclick="ctl('graphics',{lower_third:{title:val('ltTitle'),subtitle:val('ltSub')}})">Show</button>
+        <button onclick="ctl('graphics',{lower_third:null})">Hide</button>
+      </div>
+      <h4>Automation regions</h4>
+      <div id="regions"></div>
+    </div>
+  </div>
+</section>
+
+<!-- SCHEDULE -->
+<section id="schedule" class="tab">
+  <div class="card">
+    <div class="row between wrap">
+      <div class="row"><h3>Daily playlist</h3> <select id="daySel"></select></div>
+      <div class="row wrap">
+        <span class="muted small">Insert after selected row:</span>
+        <select id="insMedia"></select>
+        <button onclick="insertMedia()">Insert clip</button>
+        <button onclick="insertBreak()">Insert ad break</button>
+        <button onclick="insertLive()">Insert live 2 min</button>
+        <button onclick="regen()" title="Refill everything after the on-air item from the template">Refill from template</button>
+      </div>
+    </div>
+    <div class="muted small" id="dayInfo"></div>
+    <div class="tablewrap"><table id="grid"><thead><tr><th>Start</th><th>Title</th><th>Type</th><th>Dur</th><th>Signals</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
+<!-- MEDIA -->
+<section id="media" class="tab">
+  <div class="card">
+    <h3>Media library</h3>
+    <form id="upForm" class="row wrap">
+      <input type="file" name="file" required>
+      <input name="title" placeholder="Title">
+      <select name="kind"><option>program</option><option>ad</option><option>filler</option></select>
+      <button type="submit">Upload and ingest</button>
+      <span id="upMsg" class="muted small"></span>
+    </form>
+    <div class="tablewrap"><table id="mediaTbl"><thead><tr><th>Title</th><th>Kind</th><th>Duration</th><th>Status</th><th>Id</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
+<!-- AS-RUN -->
+<section id="asrun" class="tab">
+  <div class="card">
+    <div class="row between"><h3>As-run log</h3><a id="csvLink" href="/api/asrun.csv">Download CSV</a></div>
+    <div class="tablewrap"><table id="asrunTbl"><thead><tr><th>Time</th><th>Event</th><th>Title</th><th>Type</th><th>Planned</th><th>Deviation</th><th>Detail</th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
+<!-- EPG -->
+<section id="epg" class="tab">
+  <div class="card">
+    <div class="row between"><h3>EPG (XMLTV)</h3><a href="/epg.xml" target="_blank">Open epg.xml</a></div>
+    <div class="tablewrap"><table id="epgTbl"><thead><tr><th>Start</th><th>Stop</th><th>Title</th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
+<!-- STATUS -->
+<section id="status" class="tab">
+  <div id="alarms"></div>
+  <div class="grid2">
+    <div class="card"><h3>Mezzanine paths (SRT, TSDuck)</h3><div id="mezz"></div></div>
+    <div class="card"><h3>HLS origin and ad stitcher</h3><div id="hls"></div><h4>Recent splices</h4><div id="breaks"></div></div>
+    <div class="card"><h3>Engine (stand-in)</h3><pre id="engineJson"></pre></div>
+    <div class="card"><h3>Automation regions</h3><div id="regions2"></div><h4>Region events</h4><div id="regionEvents"></div></div>
+  </div>
+</section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
