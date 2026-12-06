@@ -1,0 +1,110 @@
+[
+ {
+  "id": "T01",
+  "file": "T01_bars_tone_1080i25.mxf",
+  "title": "Bars and tone",
+  "kind": "filler",
+  "seconds": 20
+ },
+ {
+  "id": "T02",
+  "file": "T02_countdown_10s_720p25.mp4",
+  "title": "Countdown leader",
+  "kind": "filler",
+  "seconds": 10
+ },
+ {
+  "id": "T03",
+  "file": "T03_programme_A_1080p2997.mov",
+  "title": "Test Programme A",
+  "kind": "program",
+  "seconds": 120
+ },
+ {
+  "id": "T04",
+  "file": "T04_programme_B_SD_4x3_576i.mpg",
+  "title": "Test Programme B (SD 4:3)",
+  "kind": "program",
+  "seconds": 60
+ },
+ {
+  "id": "T05",
+  "file": "T05_programme_C_vertical_9x16.webm",
+  "title": "Test Programme C (vertical)",
+  "kind": "program",
+  "seconds": 45
+ },
+ {
+  "id": "T06",
+  "file": "T06_programme_D_no_audio.mp4",
+  "title": "Test Programme D (no audio)",
+  "kind": "program",
+  "seconds": 30,
+  "expect": "silence"
+ },
+ {
+  "id": "T07",
+  "file": "T07_programme_E_5_1_audio.mp4",
+  "title": "Test Programme E (5.1)",
+  "kind": "program",
+  "seconds": 30
+ },
+ {
+  "id": "T08",
+  "file": "T08_qc_trap_black_silence.mp4",
+  "title": "QC trap clip",
+  "kind": "program",
+  "seconds": 40,
+  "expect": "black+silence"
+ },
+ {
+  "id": "T09",
+  "file": "T09_ad_15s.mp4",
+  "title": "Test ad A 15s",
+  "kind": "ad",
+  "seconds": 15
+ },
+ {
+  "id": "T10",
+  "file": "T10_ad_30s.mp4",
+  "title": "Test ad B 30s",
+  "kind": "ad",
+  "seconds": 30
+ },
+ {
+  "id": "T11",
+  "file": "T11_ad_odd_14.92s.mp4",
+  "title": "Test ad C 14.92s (odd length)",
+  "kind": "ad",
+  "seconds": 14.92
+ },
+ {
+  "id": "T12",
+  "file": "T12_ad_20s.mp4",
+  "title": "Test ad D 20s",
+  "kind": "ad",
+  "seconds": 20
+ },
+ {
+  "id": "T13",
+  "file": "T13_slate_be_right_back.mp4",
+  "title": "Slate: We'll be right back",
+  "kind": "filler",
+  "seconds": 10
+ },
+ {
+  "id": "T14",
+  "file": "T14_not_a_video.mp4",
+  "title": "Corrupt file (must fail ingest)",
+  "kind": "program",
+  "seconds": 0,
+  "expect": "fail"
+ },
+ {
+  "id": "T15",
+  "file": "T15_long_form_10min.mp4",
+  "title": "Long-form programme (10 min)",
+  "kind": "program",
+  "seconds": 600
+ }
+]
