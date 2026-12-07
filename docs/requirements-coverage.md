@@ -32,13 +32,15 @@ requirement; **Deployment** = needs AWS or partners; **Not in demo**.
 
 | Ref | Demo |
 |---|---|
-| APP-AUT-25 (scheduler UX), APP-AUT-26 (correct timing and DST) | Shown: daily grid with lock, insert/move/delete; days built in the channel's time zone (`TZ`), so DST days are 23 h / 25 h. |
+| APP-AUT-25 (scheduler UX), APP-AUT-26 (correct timing and DST) | Shown: daily grid with lock, drag-and-drop build from the library, insert/move/delete, copy a day onto future days; days built in the channel's time zone (`TZ`), so DST days are 23 h / 25 h. |
 | APP-AUT-27 (breaks for SSAI and faults), APP-ADS-01, APP-LIV-10 (live ad control) | Shown: scheduled and manual breaks, also during live. |
-| APP-AUT-30 (no dead air) | Shown: gaps play a filler clip; missing media and failed live show a slate. |
+| APP-AUT-30 (no dead air) | Shown: rescue content (flagged in the library) airs on a playlist hole, missing media, a stalled decoder or a lost live feed, and on demand (Rescue now); as-run logs each rescue with its reason. Without rescue content: filler, then slate. |
 | APP-ING-09/12 (ingest paths, black/silence QC) | Shown: upload in GUI, normalisation to house format, black and silence detection. |
 | APP-LIV-04/05/06/09 (live resilience, take live, emergency) | Partial: take live / return, scheduled live windows, slate and reconnect when the feed drops. |
 | APP-GFX-14/16 (graphics automation) | Partial: logo, clock, lower third from the GUI/API, and scheduled as secondary events (lower third, full-screen, logo, countdown) with offsets from asset start/end, markers or other events; see docs/secondary-events.md. HTML5 renderer and Singular: deployment. |
-| APP-MON-06/07 (MCR monitoring, dead-air prevention) | Partial: Status tab and alarms; no multiviewer. |
+| APP-MON-06/07 (MCR monitoring, dead-air prevention) | Partial: Status tab and alarms, Playout readiness panel (next 3 h), WebRTC program preview; no multiviewer. |
+| Operator transport (Take Next, Hold) | Shown on the Playout tab; the schedule moves by the same amount so EPG and as-run stay true. See docs/gui-poc.md. |
+| Library metadata (video type, audio tracks, captions, side files) | Shown: probed on ingest (source and house format), every audio track kept with editable language and label, SCC sidecars validated, side files attached per item. Caption insertion on air: MVP. |
 | APP-RPT-01/03 (as-run CSV, ad reconciliation) | Shown: as-run with planned vs actual and splice events, CSV export. |
 | APP-API-01..06 (GUI = API, OpenAPI) | Partial: everything the GUI does is an HTTP API; OpenAPI at `/docs` per region. No auth, keys or webhooks. |
 | APP-PLY-14 (4 s pre-roll) | Not yet: splices are immediate (see architecture limits). |

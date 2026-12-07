@@ -171,6 +171,11 @@ def status():
     leaders = [r for r in regions.values() if r.get("role") == "leader"]
     if not leaders:
         alarms.append("No automation region is leader")
+    rs = (eng or {}).get("rescue") or {}
+    if rs.get("active") and not str(rs.get("reason", "")).startswith("operator"):
+        alarms.append(f"Rescue content on air: {rs.get('reason')}")
+    if eng and not rs.get("clips"):
+        alarms.append("No rescue content flagged in the library")
     for a in ((eng or {}).get("secondary") or {}).get("alarms", []):
         alarms.append(f"Secondary event {a['event']}: {a['what']}")
     return {"time": time.time(), "engine": eng, "regions": regions, "mezzanine": paths,

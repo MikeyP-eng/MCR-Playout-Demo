@@ -1,0 +1,27 @@
+# MediaMTX for the local demo: live ingest (SRT/RTMP/RTSP) and the WebRTC program preview.
+# Unlisted settings keep MediaMTX defaults.
+logLevel: info
+
+# Control API (read only use: the automation checks which live sources are online for
+# the Playout readiness panel). Reachable on the Docker network only; port not published.
+api: yes
+apiAddress: :9997
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+
+authInternalUsers:
+  # demo: no credentials on the private Docker network / localhost
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+      - action: playback
+      - action: api
+
+paths:
+  all_others:

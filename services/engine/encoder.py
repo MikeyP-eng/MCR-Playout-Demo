@@ -44,6 +44,11 @@ def build_cmd(render_fps, afd, hls_dir):
     muxrate = env("MEZZ_MUXRATE", "7000000")
     tee = [f"[f=mpegts:onfail=ignore:mpegts_service_id=1:muxrate={muxrate}:max_delay=1500000]{t}?pkt_size=1316"
            for t in mezz_targets]
+    # low-latency program preview for the operator GUI: plain TS to the preview relay, which
+    # republishes to MediaMTX for WebRTC (WHEP). On AWS: MediaLive output -> confidence monitor.
+    preview = env("PREVIEW_TARGET", "udp://program-preview:5002")
+    if preview:
+        tee.append(f"[f=mpegts:onfail=ignore:mpegts_service_id=1]{preview}?pkt_size=1316")
     tee.append(f"[f=hls:onfail=ignore:{hls_opts}:hls_segment_filename={hls_dir}/720p/seg_%d.ts]{hls_dir}/720p/index.m3u8")
     x264_common = ["-preset", preset, "-g", str(G), "-keyint_min", str(G), "-sc_threshold", "0", "-bf", "0"]
     return [

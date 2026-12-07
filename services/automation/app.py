@@ -4,7 +4,9 @@ import csv
 import io
 import json
 import logging
+import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -17,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 
 from services.common import config
 from services.common.config import env
-from . import epg, events as sec, scheduler
+from . import epg, events as sec, library, scheduler
 from .adapters import make_adapter
 from .replication import Replicator
 from .store import Store
@@ -55,8 +57,12 @@ def seed_library():
 
 
 def housekeeping():
+    enriched = False
     while True:
         try:
+            if repl.is_leader() and not enriched:
+                enrich_library()
+                enriched = True
             if repl.is_leader():
                 made = scheduler.ensure_days(store)
                 if made:
@@ -185,8 +191,9 @@ def ingest(mid, src):
     n = scheduler.frames_of(probe_duration(src))
     exact = f"{n / F:.6f}"
     cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", src]
+    source = library.describe(src)
     if has_audio(src):
-        amap = ["-map", "0:v:0", "-map", "0:a:0"]
+        amap = ["-map", "0:v:0", "-map", "0:a"]  # keep every audio track (track 1 airs by default)
     else:
         cmd += ["-f", "lavfi", "-i", f"anullsrc=r={config.AUDIO_RATE}:cl=stereo"]
         amap = ["-map", "0:v:0", "-map", "1:a:0"]
@@ -199,6 +206,7 @@ def ingest(mid, src):
         got = probe_frames(dst) or n
         m.update(status="ready", filename=f"library/{mid}.mp4", duration=got / F,
                  notes=qc(dst) + ("" if got == n else f"; conform gave {got} frames, expected {n}"))
+        m["meta"] = _details(m, dst, source)
     except subprocess.CalledProcessError as e:
         m.update(status="failed", notes=(e.stderr or b"").decode()[-300:])
     store.put_media(m)
@@ -227,6 +235,169 @@ async def media_upload(file: UploadFile = File(...), title: str = Form(""), kind
 def media_delete(mid: str):
     store.delete_media(mid)
     return {"ok": True}
+
+
+def _details(m, path, source=None):
+    """Library details for an ingested item: house-format probe, the source's own video type
+    and audio tracks (what the operator uploaded), and a poster frame. Keeps operator fields."""
+    meta = dict(m.get("meta") or {})
+    house = library.describe(path)
+    if source is not None:
+        meta["source"] = {k: source[k] for k in ("container", "video", "audio_tracks", "embedded_captions")}
+        if source.get("embedded_captions"):
+            # the house transcode does not carry 608/708 yet: say so instead of losing them silently
+            meta["caption_note"] = "Source has embedded captions; attach an SCC sidecar to air them (MVP: pass-through)"
+    old = {t["index"]: t for t in meta.get("audio_tracks", [])}
+    src_tracks = (meta.get("source") or {}).get("audio_tracks") or []
+    tracks = []
+    for t in house["audio_tracks"]:
+        st = src_tracks[t["index"]] if t["index"] < len(src_tracks) else {}
+        o = old.get(t["index"], {})
+        tracks.append({**t, "language": o.get("language") or st.get("language") or t["language"],
+                       "label": o.get("label") or st.get("label") or ("Main" if t["index"] == 0 else f"Track {t['index'] + 1}")})
+    meta.update(container=house["container"], size=house["size"], video=house["video"], audio_tracks=tracks,
+                embedded_captions=house["embedded_captions"] or bool((meta.get("source") or {}).get("embedded_captions")))
+    meta.setdefault("side_files", [])
+    meta.setdefault("rescue", False)
+    meta["poster"] = library.poster(path, _poster_path(m["id"]), m.get("duration") or 0)
+    return meta
+
+
+def _poster_path(mid):
+    os.makedirs(f"{MEDIA_DIR}/library/posters", exist_ok=True)
+    return f"{MEDIA_DIR}/library/posters/{mid}.jpg"
+
+
+def _side_dir(mid):
+    d = f"{MEDIA_DIR}/library/side/{mid}"
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def enrich_library():
+    """Fill in library details for items that predate them (seeded demo media, older ingests)."""
+    for m in store.list_media():
+        if m["status"] != "ready" or not m.get("filename") or (m.get("meta") or {}).get("video"):
+            continue
+        path = os.path.join(MEDIA_DIR, m["filename"])
+        if os.path.exists(path):
+            try:
+                m["meta"] = _details(m, path, library.describe(path))
+                store.put_media(m)
+            except Exception as e:
+                log.warning("details for %s: %s", m["id"], e)
+    if not any((m.get("meta") or {}).get("rescue") for m in store.list_media()):
+        # default rescue content: the station ident (operators change it on the Library page)
+        for m in store.list_media():
+            if m["kind"] == "filler" and m["status"] == "ready":
+                m["meta"]["rescue"] = True
+                store.put_media(m)
+                store.add_audit("media_update", m["id"], {"after": {"rescue": True}}, actor="system")
+                break
+
+
+@app.get("/api/media/{mid}")
+def media_get(mid: str):
+    m = store.get_media(mid)
+    if not m:
+        raise HTTPException(404, "unknown media")
+    return {**m, "flags": library.readiness(m.get("meta") or {})}
+
+
+@app.put("/api/media/{mid}")
+def media_update(mid: str, body: dict):
+    """body: {title?, kind?, rescue?, audio_tracks?: [{index, language?, label?}]}"""
+    m = store.get_media(mid)
+    if not m:
+        raise HTTPException(404, "unknown media")
+    before = {"title": m["title"], "kind": m["kind"], "rescue": m["meta"].get("rescue"),
+              "audio_tracks": m["meta"].get("audio_tracks")}
+    if body.get("title"):
+        m["title"] = str(body["title"])[:200]
+    if body.get("kind"):
+        if body["kind"] not in ("program", "ad", "filler", "slate"):
+            raise HTTPException(400, "kind must be program, ad, filler or slate")
+        m["kind"] = body["kind"]
+    if "rescue" in body:
+        if body["rescue"] and m["status"] != "ready":
+            raise HTTPException(409, "only ready media can be rescue content")
+        m["meta"]["rescue"] = bool(body["rescue"])
+    for t in body.get("audio_tracks") or []:
+        for x in m["meta"].get("audio_tracks", []):
+            if x["index"] == t.get("index"):
+                if t.get("language"):
+                    x["language"] = re.sub(r"[^a-z]", "", str(t["language"]).lower())[:3] or "und"
+                if "label" in t:
+                    x["label"] = str(t["label"])[:60]
+    store.put_media(m)
+    store.add_audit("media_update", mid, {"before": before, "after": {k: body[k] for k in body}})
+    return media_get(mid)
+
+
+@app.post("/api/media/{mid}/sidefile")
+async def media_sidefile(mid: str, file: UploadFile = File(...), kind: str = Form("")):
+    """Attach a side file (SCC captions, artwork, documents). SCC files are validated."""
+    m = store.get_media(mid)
+    if not m:
+        raise HTTPException(404, "unknown media")
+    name = library.safe_name(file.filename)
+    data = await file.read()
+    if len(data) > 50 << 20:
+        raise HTTPException(413, "side files are limited to 50 MB in the demo")
+    k = library.side_kind(name, kind)
+    entry = {"name": name, "kind": k, "size": len(data), "uploaded": time.time()}
+    if k == "captions_scc":
+        r = library.parse_scc(data.decode("latin-1"))
+        entry.update(captions=r["captions"], first_tc=r["first_tc"], last_tc=r["last_tc"],
+                     drop_frame=r["drop_frame"], errors=r["errors"])
+    with open(os.path.join(_side_dir(mid), name), "wb") as f:
+        f.write(data)
+    files = [x for x in m["meta"].get("side_files", []) if x["name"] != name] + [entry]
+    m["meta"]["side_files"] = files
+    store.put_media(m)
+    store.add_audit("sidefile_add", mid, {"after": entry})
+    return media_get(mid)
+
+
+@app.get("/api/media/{mid}/sidefile/{name}")
+def media_sidefile_get(mid: str, name: str):
+    path = os.path.join(_side_dir(mid), library.safe_name(name))
+    if not os.path.exists(path):
+        raise HTTPException(404, "no such side file")
+    return FileResponse(path, filename=library.safe_name(name))
+
+
+@app.delete("/api/media/{mid}/sidefile/{name}")
+def media_sidefile_delete(mid: str, name: str):
+    m = store.get_media(mid)
+    if not m:
+        raise HTTPException(404, "unknown media")
+    name = library.safe_name(name)
+    m["meta"]["side_files"] = [x for x in m["meta"].get("side_files", []) if x["name"] != name]
+    store.put_media(m)
+    try:
+        os.remove(os.path.join(_side_dir(mid), name))
+    except OSError:
+        pass
+    store.add_audit("sidefile_delete", mid, {"before": {"name": name}})
+    return media_get(mid)
+
+
+@app.get("/api/media/{mid}/poster")
+def media_poster(mid: str):
+    path = _poster_path(mid)
+    if not os.path.exists(path):
+        raise HTTPException(404, "no poster")
+    return FileResponse(path, media_type="image/jpeg", headers={"cache-control": "max-age=60"})
+
+
+@app.get("/api/media/{mid}/proxy")
+def media_proxy(mid: str):
+    """The house-format file itself, for the Coming Up preview player (range requests supported)."""
+    m = store.get_media(mid)
+    if not m or not m.get("filename") or not os.path.exists(os.path.join(MEDIA_DIR, m["filename"])):
+        raise HTTPException(404, "no media file")
+    return FileResponse(os.path.join(MEDIA_DIR, m["filename"]), media_type="video/mp4")
 
 
 # ---------------------------------------------------------------- schedule
@@ -349,6 +520,88 @@ def day_move(day: str, body: dict):
     return _edit(day, fn)
 
 
+def _blocks(items):
+    """Group a playlist into movable blocks: an ad break (all its items) moves as one."""
+    blocks = []
+    for it in items:
+        if blocks and it.get("break_id") and blocks[-1][-1].get("break_id") == it.get("break_id"):
+            blocks[-1].append(it)
+        else:
+            blocks.append([it])
+    return blocks
+
+
+@app.post("/api/days/{day}/reorder")
+def day_reorder(day: str, body: dict):
+    """Drag and drop: move an item (or its whole ad break) to just after `after_id`
+    (null = first editable position). Items on air or locked never move."""
+    def fn(tail):
+        blocks = _blocks(tail)
+        i = next((k for k, b in enumerate(blocks) if any(x["id"] == body["id"] for x in b)), None)
+        if i is None:
+            raise HTTPException(409, "item is on air, locked or unknown")
+        blk = blocks.pop(i)
+        j = 0
+        if body.get("after_id"):
+            j = next((k + 1 for k, b in enumerate(blocks) if any(x["id"] == body["after_id"] for x in b)), None)
+            if j is None:
+                # dropped on the on-air/locked part: first editable position
+                if not any(x["id"] == body["after_id"] for x in store.get_day(day) or []):
+                    raise HTTPException(409, "drop target is unknown")
+                j = 0
+        blocks.insert(j, blk)
+        return [x for b in blocks for x in b]
+    r = _edit(day, fn)
+    store.add_audit("playlist_reorder", day, {"after": body})
+    return r
+
+
+def _fresh_copy(items):
+    """Copy of playlist items with new ids (ad breaks get new break ids, so cues stay unique)."""
+    bmap, out = {}, []
+    for it in items:
+        c = dict(it, id=scheduler.new_id())
+        if it.get("break_id"):
+            c["break_id"] = bmap.setdefault(it["break_id"], scheduler.new_id())
+        out.append(c)
+    return out
+
+
+@app.post("/api/days/{day}/copy")
+def day_copy(day: str, body: dict):
+    """Copy a day's playlist to other days. body: {to: [YYYY-MM-DD, ...]}.
+    Past days are refused; for today only the part after the on-air item is replaced."""
+    src = store.get_day(day)
+    if not src:
+        raise HTTPException(404, "nothing to copy")
+    today = scheduler.today()
+    done = []
+    for d in body.get("to") or []:
+        try:
+            scheduler.day_start(d)
+        except ValueError:
+            raise HTTPException(400, f"bad date {d}")
+        if d < today or d == day:
+            raise HTTPException(409, f"cannot copy onto {d}" + (" (past day)" if d < today else ""))
+    for d in body.get("to") or []:
+        if d == today:
+            # keep what is on air and locked; fill the rest of today from the source day's same time on
+            items = store.get_day(d) or []
+            nlock = _locked_count(d, items)
+            used = sum(i["slot"] for i in items[:nlock])
+            t, rest = 0.0, []
+            for it in src:
+                if t >= used:
+                    rest.append(it)
+                t += it["slot"]
+            store.put_day(d, items[:nlock] + _fresh_copy(rest))
+        else:
+            store.put_day(d, _fresh_copy(src))
+        done.append(d)
+    store.add_audit("playlist_copy", day, {"after": {"to": done}})
+    return {"ok": True, "copied_to": done, "days": store.list_days()}
+
+
 @app.post("/api/days/{day}/regenerate")
 def day_regenerate(day: str):
     media = [m for m in store.list_media() if m["status"] == "ready"]
@@ -373,7 +626,13 @@ def playlist(days: int = 3):
     flat = scheduler.flatten(store, ds)
     return {"generated": time.time(), "region": REGION, "epoch": repl.epoch, "role": repl.role,
             "data_version": store.get_meta("data_version", 0), "items": flat,
-            "events": scheduler.event_occurrences(store, flat)}
+            "events": scheduler.event_occurrences(store, flat), "rescue": rescue_list()}
+
+
+def rescue_list():
+    """Rescue content for the player: plays on a playlist hole or a playout fault, or on demand."""
+    return [{"media_id": m["id"], "title": m["title"], "filename": m["filename"], "duration": m["duration"]}
+            for m in store.list_media() if m["status"] == "ready" and m.get("filename") and (m.get("meta") or {}).get("rescue")]
 
 
 # ---------------------------------------------------------------- secondary events (PRD phase 1/2)
@@ -550,6 +809,150 @@ def control_status():
         return adapter.status()
     except Exception as e:
         raise HTTPException(502, f"engine unreachable: {e}")
+
+
+def _find_item(item_id):
+    """(day, index, items, start) of a playlist item in yesterday/today/tomorrow."""
+    for k in (0, -1, 1):
+        d = scheduler.today(k)
+        items = store.get_day(d) or []
+        t = scheduler.day_start(d)
+        for n, it in enumerate(items):
+            if it["id"] == item_id:
+                return d, n, items, t
+            t = round(t + it["slot"], 6)
+    return None
+
+
+@app.post("/api/control/take_next")
+def control_take_next():
+    """End the on-air item at the next GOP boundary (at least 2 s ahead, so both the
+    player and the mezzanine get the change in time) and start the next one. If the
+    operator is holding, the held item is extended to that boundary instead. Either way the
+    rest of the day moves up or back by the same amount, so as-run and EPG stay true."""
+    st = adapter.status()
+    if st.get("mode") == "live":
+        r = adapter.return_to_schedule()
+        store.add_audit("take_next", "live", {"after": {"mode": "schedule"}})
+        return {"ok": True, "returned_to_schedule": True, **r}
+    if st.get("mode") == "break":
+        raise HTTPException(409, "Take Next is not available during an operator ad break")
+    on = st.get("on_air") or {}
+    found = _find_item(on.get("id")) if on.get("id") else None
+    if not found:
+        raise HTTPException(409, "nothing from the playlist is on air")
+    day, n, items, _ = found
+    start = scheduler.day_start(day) + sum(i["slot"] for i in items[:n])
+    it = items[n]
+    if it.get("break_id"):
+        raise HTTPException(409, "on-air item is part of an ad break; Take Next would cut the break short of its SCTE-35 duration")
+    G = config.GOP_SECONDS
+    at = math.ceil((time.time() + 2.0) / G) * G
+    old = it["slot"]
+    it["slot"] = round(max(G, at - start), 6)
+    at = start + it["slot"]
+    store.put_day(day, items)
+    store.add_audit("take_next", it["id"], {"before": {"slot": old}, "after": {"slot": it["slot"], "at": at, "title": it["title"]}})
+    r = adapter.take_next(at)
+    return {"ok": True, "at": at, "slot_change": round(it["slot"] - old, 3), "engine": r}
+
+
+@app.post("/api/control/hold")
+def control_hold(body: dict):
+    """Hold the on-air item: the next item does not start until Take Next (or release)."""
+    r = adapter.hold(bool(body.get("on", True)))
+    store.add_audit("hold" if body.get("on", True) else "hold_release", (r.get("item") or {}).get("id", ""), {"after": r})
+    return r
+
+
+@app.post("/api/control/rescue")
+def control_rescue(body: dict):
+    """Manual rescue: put the rescue content on air now (on: false returns to the schedule)."""
+    if body.get("on", True) and not rescue_list():
+        raise HTTPException(409, "no rescue content: flag a clip as rescue on the Library page")
+    r = adapter.rescue(bool(body.get("on", True)))
+    store.add_audit("rescue_on" if body.get("on", True) else "rescue_off", "", {"after": r})
+    return r
+
+
+# ---------------------------------------------------------------- readiness (Playout page)
+MTX_API = env("MEDIAMTX_API", "http://mediamtx:9997")
+
+
+def _live_sources():
+    try:
+        r = httpx.get(f"{MTX_API}/v3/paths/list", timeout=1.5)
+        return {p["name"]: bool(p.get("ready")) for p in r.json().get("items", [])}
+    except Exception:
+        return None
+
+
+@app.get("/api/readiness")
+def readiness(hours: float = 3):
+    """Is the next part of the playlist ready to air? Per item: media present and ingested,
+    file on disk, fits its slot, captions, secondary-event errors, live source online.
+    Plus channel-level checks: engine, rescue content, playlist cache horizon."""
+    now = time.time()
+    flat = scheduler.flatten(store, [scheduler.today(k) for k in (0, 1)])
+    flat = [i for i in flat if i["start"] + i["slot"] > now and i["start"] < now + hours * 3600]
+    media = {m["id"]: m for m in store.list_media()}
+    live = None
+    ev_err = {}
+    out = []
+    for it in flat:
+        checks = []
+        if it.get("media_id"):
+            m = media.get(it["media_id"])
+            if not m:
+                checks.append(("fail", "media deleted from the library"))
+            elif m["status"] != "ready":
+                checks.append(("fail", f"media {m['status']}"))
+            elif not m.get("filename") or not os.path.exists(os.path.join(MEDIA_DIR, m["filename"])):
+                checks.append(("fail", "media file missing on disk (rescue will air)"))
+            else:
+                over = m["duration"] - it["slot"]
+                if over > 0.5 / config.FPS and it.get("role") != "break_slate":
+                    checks.append(("warn", f"clip is {over:.2f} s longer than its slot (will be cut)"))
+                elif -over > config.GOP_SECONDS and not it.get("break_id"):
+                    checks.append(("warn", f"slot is {-over:.1f} s longer than the clip (black/rescue tail)"))
+                fl = library.readiness(m.get("meta") or {})
+                if fl["caption_errors"]:
+                    checks.append(("warn", "caption sidecar has errors"))
+                checks.append(("info", "captions" if fl["captions"] else "no captions"))
+                if m["id"] not in ev_err:
+                    evs = store.list_events(m["id"])
+                    ev_err[m["id"]] = sum(len(e["errors"]) for e in _event_view(m["id"], evs)["events"]) if evs else 0
+                if ev_err[m["id"]]:
+                    checks.append(("warn", f"{ev_err[m['id']]} secondary event error(s)"))
+        elif it.get("kind") == "live":
+            if live is None:
+                live = _live_sources() or {}
+            ok = live.get(it.get("live_path"))
+            soon = it["start"] - now < 120
+            if ok:
+                checks.append(("ok", f"live source {it.get('live_path')} online"))
+            else:
+                checks.append(("fail" if soon else "warn", f"live source {it.get('live_path')} not online"))
+        elif it.get("role") == "break_slate":
+            checks.append(("info", "break slate"))
+        worst = "fail" if any(c[0] == "fail" for c in checks) else "warn" if any(c[0] == "warn" for c in checks) else "ok"
+        out.append({"id": it["id"], "start": it["start"], "slot": it["slot"], "title": it["title"], "role": it.get("role"),
+                    "status": worst, "checks": [{"level": a, "text": b} for a, b in checks]})
+    chan = []
+    try:
+        st = adapter.status()
+        chan.append(("ok" if st.get("encoder_alive") else "fail", "engine encoder " + ("running" if st.get("encoder_alive") else "down")))
+        horizon = (st.get("cached_until") or 0) - now
+        chan.append(("ok" if horizon > 24 * 3600 else "warn", f"player cache covers {horizon / 3600:.1f} h"))
+        if st.get("rescue", {}).get("active"):
+            chan.append(("warn", f"rescue on air: {st['rescue'].get('reason')}"))
+    except Exception:
+        chan.append(("fail", "engine unreachable"))
+    rl = rescue_list()
+    chan.append(("ok", f"rescue content: {', '.join(r['title'] for r in rl)}") if rl else ("warn", "no rescue content flagged"))
+    chan.append(("ok" if repl.is_leader() else "warn", f"automation region {REGION} is {repl.role}"))
+    return {"time": now, "hours": hours, "channel": [{"level": a, "text": b} for a, b in chan], "items": out,
+            "summary": {k: sum(1 for i in out if i["status"] == k) for k in ("ok", "warn", "fail")}}
 
 
 @app.post("/api/control/take_live")

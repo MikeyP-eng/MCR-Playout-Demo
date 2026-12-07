@@ -5,7 +5,8 @@
 #   automation-a/b  -> same code on ECS/Fargate in two regions (DynamoDB global tables)
 #   engine          -> STAND-IN for Brane's in-house engine (feeds MediaLive)
 #   mezz-a/b        -> MediaConnect flows (dual SRT paths)
-#   mediamtx        -> live SRT/RTMP ingest gateway (MediaConnect / MediaLive input)
+#   mediamtx        -> live SRT/RTMP ingest gateway (MediaConnect / MediaLive input);
+#                      also serves the WebRTC program preview (confidence monitor on AWS)
 #   stitcher        -> MediaTailor (+ MediaPackage manifest cues)
 #   nginx           -> CloudFront + ALB
 #   monitor         -> CloudWatch + independent probes
@@ -34,10 +35,34 @@ services:
   mediamtx:
     image: bluenviron/mediamtx:1
     restart: unless-stopped
+    volumes: [./mediamtx/mediamtx.yml:/mediamtx.yml:ro]
+    environment:
+      # Address the browser uses to reach WebRTC media. Set WEBRTC_HOST to this machine's
+      # LAN IP when the GUI is opened from another computer (e.g. WEBRTC_HOST=192.168.1.20).
+      MTX_WEBRTCADDITIONALHOSTS: ${WEBRTC_HOST:-127.0.0.1}
     ports:
       - "8890:8890/udp"   # SRT (OBS: srt://localhost:8890?streamid=publish:live1)
       - "1935:1935"       # RTMP (OBS: rtmp://localhost/live1)
       - "8554:8554"       # RTSP
+      - "8189:8189/udp"   # WebRTC media (program preview)
+      - "8189:8189/tcp"   # WebRTC media over TCP (fallback)
+
+  program-preview:
+    # Program preview relay: engine output (TS over UDP) -> MediaMTX path "program",
+    # audio re-encoded to Opus so browsers can play it over WebRTC.
+    <<: *app
+    command:
+      - sh
+      - -c
+      - >
+        while true; do
+        ffmpeg -nostdin -loglevel error -fflags nobuffer
+        -i "udp://0.0.0.0:5002?fifo_size=1000000&overrun_nonfatal=1"
+        -map 0:v:0 -map 0:a:0 -c:v copy -c:a libopus -b:a 96k -ar 48000 -ac 2
+        -f rtsp -rtsp_transport tcp rtsp://mediamtx:8554/program;
+        sleep 2; done
+    environment: { TZ: "${TZ:-America/New_York}" }
+    depends_on: [mediamtx]
 
   automation-a:
     <<: *app
@@ -88,6 +113,7 @@ services:
       mezz-a: { condition: service_started }
       mezz-b: { condition: service_started }
       stitcher: { condition: service_started }
+      program-preview: { condition: service_started }
 
   stitcher:
     <<: *app

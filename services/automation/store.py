@@ -31,6 +31,9 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = [r["name"] for r in self.db.execute("PRAGMA table_info(media)")]
+        if "meta" not in cols:  # library details (video/audio/captions/side files/rescue)
+            self.db.execute("ALTER TABLE media ADD COLUMN meta TEXT")
         self.db.commit()
 
     # ---- meta -------------------------------------------------------------
@@ -48,20 +51,28 @@ class Store:
         self.set_meta("data_version", self.get_meta("data_version", 0) + 1)
 
     # ---- media ------------------------------------------------------------
+    @staticmethod
+    def _media_row(r):
+        d = dict(r)
+        d["meta"] = json.loads(d.get("meta") or "{}")
+        return d
+
     def list_media(self):
         with self.lock:
-            return [dict(r) for r in self.db.execute("SELECT * FROM media ORDER BY kind, title")]
+            return [self._media_row(r) for r in self.db.execute("SELECT * FROM media ORDER BY kind, title")]
 
     def get_media(self, mid):
         with self.lock:
             r = self.db.execute("SELECT * FROM media WHERE id=?", (mid,)).fetchone()
-            return dict(r) if r else None
+            return self._media_row(r) if r else None
 
     def put_media(self, m):
         m = {"notes": "", "created": time.time(), "status": "ready", **m}
+        m["meta"] = m.get("meta") or {}
+        row = {**m, "meta": json.dumps(m["meta"])}
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO media(id,title,kind,filename,duration,status,created,notes) "
-                            "VALUES(:id,:title,:kind,:filename,:duration,:status,:created,:notes)", m)
+            self.db.execute("INSERT OR REPLACE INTO media(id,title,kind,filename,duration,status,created,notes,meta) "
+                            "VALUES(:id,:title,:kind,:filename,:duration,:status,:created,:notes,:meta)", row)
             self.db.commit()
             self.bump_version()
         return m
@@ -177,8 +188,9 @@ class Store:
             self.db.execute("DELETE FROM media")
             self.db.execute("DELETE FROM days")
             for m in snap["media"]:
-                self.db.execute("INSERT INTO media(id,title,kind,filename,duration,status,created,notes) "
-                                "VALUES(:id,:title,:kind,:filename,:duration,:status,:created,:notes)", m)
+                self.db.execute("INSERT INTO media(id,title,kind,filename,duration,status,created,notes,meta) "
+                                "VALUES(:id,:title,:kind,:filename,:duration,:status,:created,:notes,:meta)",
+                                {**m, "meta": json.dumps(m.get("meta") or {})})
             for d, items in snap["days"].items():
                 self.db.execute("INSERT INTO days(day,items,updated) VALUES(?,?,?)", (d, json.dumps(items), time.time()))
             for a in snap["asrun"]:
