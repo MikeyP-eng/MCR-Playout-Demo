@@ -209,6 +209,14 @@ class Engine:
         self.event_id = int(time.time()) & 0x3FFFFFFF
         self.started = time.time()
         self.encoder = None
+        self.bslate_file = f"{CACHE_DIR}/break-slate.json"
+        self.bslate = {"title": env("BREAK_SLATE_TITLE", "We'll be right back"),
+                       "subtitle": env("BREAK_SLATE_SUBTITLE", config.CHANNEL_NAME), "filename": None}
+        try:
+            self.bslate.update(json.load(open(self.bslate_file)))
+        except (OSError, ValueError):
+            pass
+        self.bslate_src = None
 
     # ---------------- helpers
     def slate(self, title, sub=""):
@@ -216,6 +224,40 @@ class Engine:
         if k not in self.slates:
             self.slates[k] = slate(W, H, title, sub)
         return self.slates[k]
+
+    # ---------------- break slate (unfilled break time on the program/mezzanine path)
+    def set_break_slate(self, cmd):
+        with self.lock:
+            for k in ("title", "subtitle", "filename", "media_title"):
+                if k in cmd:
+                    self.bslate[k] = cmd[k]
+            if not self.bslate.get("filename"):
+                self.bslate.pop("media_title", None)
+            self._close(self.bslate_src)
+            self.bslate_src = None
+            tmp = self.bslate_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.bslate, f)
+            os.replace(tmp, self.bslate_file)
+            return dict(self.bslate)
+
+    def break_slate_frame(self):
+        """Next frame of the configured break slate: a looping house clip, else the text slate."""
+        fn = self.bslate.get("filename")
+        if fn and os.path.exists(os.path.join(MEDIA_DIR, fn)):
+            s = self.bslate_src
+            if s is None or s.finished():
+                self._close(s)
+                s = self.bslate_src = file_source(os.path.join(MEDIA_DIR, fn), 0, W, H, R, label="break slate")
+            v, a = s.get(wait=0.3 if s.frames_out == 0 else 0.03)
+            if v is not None:
+                return v, a
+            if s.frames_out:
+                return self.last_frame, None
+        return self.slate(self.bslate.get("title") or "We'll be right back", self.bslate.get("subtitle") or ""), None
+
+    def _in_break(self, key):
+        return key[0] == "break" or (self.cur_item or {}).get("role") in ("ad", "break_slate")
 
     def _open(self, item, t):
         offset = max(0.0, t - item["start"])
@@ -319,15 +361,16 @@ class Engine:
         elif key[0] == "break":
             ov = self.override
             ads = ov["ads"]
-            if ads:
+            if ov.get("slate") or not ads:
+                item = {"id": f"{ov['id']}-slate", "title": "Break slate", "role": "break_slate", "start": t,
+                        "slot": round(ov["until"] - t, 3)}
+                ov["ad_end"] = ov["until"]
+            elif ads:
                 ad = ads[(ov["idx"]) % len(ads)]
                 src = (self.preload.pop("__break0", None) if ov["idx"] == 0 else None) or \
                     file_source(os.path.join(MEDIA_DIR, ad["filename"]), 0, W, H, R, label=ad["title"])
                 item = {**ad, "id": f"{ov['id']}-{ov['idx']}", "start": t, "slot": ad["slot"]}
                 ov["ad_end"] = t + ad["slot"]
-            else:
-                item = {"id": ov["id"], "title": "Break (no ads)", "role": "ad", "start": t, "slot": ov["seconds"]}
-                ov["ad_end"] = ov["until"]
             self.asrun.log("start", item, ts=t, operator_break=True)
         else:
             item = None
@@ -362,6 +405,10 @@ class Engine:
             ov = self.override
             if t >= ov.get("ad_end", 0):
                 ov["idx"] += 1
+                ads = ov["ads"]
+                # not enough break left for the next whole ad: slate the rest instead of cutting an ad
+                if ads and t + ads[ov["idx"] % len(ads)]["slot"] > ov["until"] + 0.5 / R:
+                    ov["slate"] = True
                 key = ("break", ov["id"], ov["idx"])
         if key != self.cur_key:
             self._switch(key, item, t)
@@ -377,6 +424,9 @@ class Engine:
                 # live feed down: retry the connection every 5 s, slate meanwhile
                 self._close(src)
                 self.cur_src = src = live_source(src_url(key, self.cur_item), W, H, R, label="live-retry")
+        if v is None and self._in_break(key) and (src is None or src.finished()):
+            # unfilled break time (slate tail, missing ad, ad shorter than its slot): break slate
+            v, a = self.break_slate_frame()
         if v is None:
             if src is None:
                 v = self.slate("Off schedule" if key[0] == "gap" else "Media unavailable",
@@ -453,6 +503,7 @@ class Engine:
             "encoder_alive": self.encoder.alive() if self.encoder else False,
             "graphics": self.graphics.state,
             "pending_break": self.pending_break,
+            "break_slate": self.bslate,
             "recent_asrun": self.asrun.recent[-10:],
             "asrun_spooled": len(self.asrun.q),
             "uptime": now - self.started,
@@ -486,6 +537,16 @@ def ret():
 @api.post("/graphics")
 def graphics(body: dict):
     return engine.graphics.set(body)
+
+
+@api.get("/break_slate")
+def break_slate_get():
+    return engine.bslate
+
+
+@api.post("/break_slate")
+def break_slate_set(body: dict):
+    return engine.set_break_slate(body)
 
 
 @api.post("/break")

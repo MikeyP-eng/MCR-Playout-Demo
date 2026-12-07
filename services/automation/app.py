@@ -66,9 +66,30 @@ def housekeeping():
         time.sleep(15)
 
 
+def normalize_schedules():
+    """One-off on start: re-lay ad breaks with frame-exact ad slots. Today and earlier keep
+    each break's total (nothing on air moves; any spare time shows the break slate);
+    later days get tight breaks."""
+    media = {m["id"]: m for m in store.list_media()}
+    today = scheduler.today()
+    for day in store.list_days():
+        items = store.get_day(day) or []
+        if not any(i.get("break_id") for i in items):
+            continue
+        new = scheduler.normalize_day([dict(i) for i in items], media, keep_windows=day <= today)
+        if new != items:
+            store.put_day(day, new)
+            log.info("re-laid ad breaks for %s", day)
+
+
 @app.on_event("startup")
 def _startup():
     seed_library()
+    try:
+        if repl.is_leader():
+            normalize_schedules()
+    except Exception as e:
+        log.warning("schedule normalise: %s", e)
     repl.start()
     threading.Thread(target=housekeeping, daemon=True).start()
 
@@ -126,6 +147,17 @@ def probe_duration(path):
     return float(out.stdout.strip() or 0)
 
 
+def probe_frames(path):
+    """Video frame count (counted from packets, so it does not trust container duration)."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                          "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
+                         capture_output=True, text=True)
+    try:
+        return int(out.stdout.strip().split(",")[0])
+    except ValueError:
+        return 0
+
+
 def has_audio(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
                           "-of", "csv=p=0", path], capture_output=True, text=True)
@@ -147,19 +179,26 @@ def ingest(mid, src):
     dst = f"{MEDIA_DIR}/library/{mid}.mp4"
     W, H, F = config.WIDTH, config.HEIGHT, config.FPS
     vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,fps={F},format=yuv420p"
+    # Frame-exact conform: the library copy has exactly N frames at the house rate and
+    # audio trimmed/padded to the same length, so the on-air slot equals the source length
+    # (before this, AAC priming made clips 10-20 ms long and ad slots rounded up 2 s).
+    n = scheduler.frames_of(probe_duration(src))
+    exact = f"{n / F:.6f}"
     cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", src]
     if has_audio(src):
         amap = ["-map", "0:v:0", "-map", "0:a:0"]
     else:
         cmd += ["-f", "lavfi", "-i", f"anullsrc=r={config.AUDIO_RATE}:cl=stereo"]
-        amap = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
-    cmd += amap + ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", str(F * 2),
+        amap = ["-map", "0:v:0", "-map", "1:a:0"]
+    cmd += amap + ["-frames:v", str(n), "-af", f"apad,atrim=end={exact}", "-t", exact, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-g", str(F * 2),
                    "-c:a", "aac", "-b:a", "192k", "-ar", str(config.AUDIO_RATE), "-ac", "2",
                    "-movflags", "+faststart", dst]
     m = store.get_media(mid)
     try:
         subprocess.run(cmd, check=True, capture_output=True)
-        m.update(status="ready", filename=f"library/{mid}.mp4", duration=probe_duration(dst), notes=qc(dst))
+        got = probe_frames(dst) or n
+        m.update(status="ready", filename=f"library/{mid}.mp4", duration=got / F,
+                 notes=qc(dst) + ("" if got == n else f"; conform gave {got} frames, expected {n}"))
     except subprocess.CalledProcessError as e:
         m.update(status="failed", notes=(e.stderr or b"").decode()[-300:])
     store.put_media(m)
@@ -171,8 +210,8 @@ def ingest(mid, src):
 
 @app.post("/api/media/upload")
 async def media_upload(file: UploadFile = File(...), title: str = Form(""), kind: str = Form("program")):
-    if kind not in ("program", "ad", "filler"):
-        raise HTTPException(400, "kind must be program, ad or filler")
+    if kind not in ("program", "ad", "filler", "slate"):
+        raise HTTPException(400, "kind must be program, ad, filler or slate")
     mid = uuid.uuid4().hex[:12]
     src = f"{MEDIA_DIR}/incoming/{mid}_{os.path.basename(file.filename or 'upload')}"
     with open(src, "wb") as f:
@@ -199,7 +238,7 @@ def day_view(day):
     for it in items:
         e = dict(it, start=t, locked=t < lock)
         out.append(e)
-        t += it["slot"]
+        t = round(t + it["slot"], 6)
     return {"day": day, "items": out, "day_start": scheduler.day_start(day),
             "day_length": scheduler.day_length(day), "total": t - scheduler.day_start(day)}
 
@@ -222,7 +261,7 @@ def _locked_count(day, items):
                 n += 1
             break
         n += 1
-        t += it["slot"]
+        t = round(t + it["slot"], 6)
     return n
 
 
@@ -279,10 +318,13 @@ def day_delete(day: str, body: dict):
         if bid and target.get("break_duration"):  # deleting the cue-out deletes the whole break
             return [i for i in tail if i.get("break_id") != bid]
         out = [i for i in tail if i["id"] != body["id"]]
-        if bid:  # keep the break's total duration consistent
-            first = next((i for i in out if i.get("break_id") == bid and i.get("break_duration")), None)
-            if first:
-                first["break_duration"] = sum(i["slot"] for i in out if i.get("break_id") == bid)
+        if bid:  # re-lay the break: exact ad lengths, slate tail to the GOP grid, cue-out duration
+            k = next((n for n, i in enumerate(out) if i.get("break_id") == bid), None)
+            if k is not None:
+                j = k
+                while j < len(out) and out[j].get("break_id") == bid:
+                    j += 1
+                out = out[:k] + scheduler.close_break(out[k:j]) + out[j:]
         return out
     return _edit(day, fn)
 
@@ -400,6 +442,24 @@ def control_graphics(body: dict):
 @app.post("/api/control/break")
 def control_break(body: dict):
     return adapter.break_now(int(body.get("seconds", 30)))
+
+
+@app.get("/api/control/break_slate")
+def control_break_slate_get():
+    return adapter.break_slate(None)
+
+
+@app.post("/api/control/break_slate")
+def control_break_slate(body: dict):
+    """body: {title?, subtitle?, media_id? (a library clip of kind slate/filler/ad; null for the text slate)}"""
+    cmd = {"title": body.get("title"), "subtitle": body.get("subtitle")}
+    if "media_id" in body:
+        if body["media_id"]:
+            m = _media_or_404(body["media_id"])
+            cmd["filename"], cmd["media_title"] = m["filename"], m["title"]
+        else:
+            cmd["filename"] = None
+    return adapter.break_slate({k: v for k, v in cmd.items() if v is not None or k == "filename"})
 
 
 # ---------------------------------------------------------------- GUI

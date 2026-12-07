@@ -55,6 +55,7 @@ async function refreshOnAir() {
         <div class="small muted">${fmtD(el)} elapsed${n.slot ? ' / ' + fmtD(n.slot) + ' (remaining ' + fmtD(n.slot - el) + ')' : ''}</div>`;
     } else $('#nowBox').innerHTML = modeTag + ' (nothing scheduled)';
     $('#nextBox').innerHTML = s.next ? `Next at ${fmtT(s.next.start)}: ${esc(s.next.title)}` : '';
+    if (s.break_slate) $('#bsNow').textContent = 'Now: ' + (s.break_slate.filename ? 'clip ' + (s.break_slate.media_title || s.break_slate.filename) : '"' + (s.break_slate.title || '') + '"');
     $('#gLogo').checked = s.graphics.logo; $('#gClock').checked = s.graphics.clock;
     const reg = Object.entries(s.regions || {}).map(([k, r]) =>
       `<div class="row"><span class="pill ${r.ok ? (r.role === 'leader' ? 'green' : 'blue') : 'red'}">Region ${k}</span>
@@ -85,6 +86,9 @@ async function loadMedia() {
   media = await api('/api/media');
   $('#insMedia').innerHTML = media.filter((m) => m.status === 'ready')
     .map((m) => `<option value="${m.id}">${esc(m.title)} (${m.kind}, ${fmtD(m.duration)})</option>`).join('');
+  const bs = $('#bsMedia'), keep = bs.value;
+  bs.innerHTML = '<option value="">Text slate</option>' + media.filter((m) => m.status === 'ready' && ['slate', 'filler'].includes(m.kind))
+    .map((m) => `<option value="${m.id}" ${m.id === keep ? 'selected' : ''}>Clip: ${esc(m.title)}</option>`).join('');
 }
 async function refreshSchedule() {
   if (!$('#daySel').value) await loadDays();
@@ -188,3 +192,11 @@ setInterval(() => { $('#clock').textContent = new Date().toLocaleTimeString([], 
 setInterval(() => { if (current === 'onair' || current === 'status') refresh(); }, 1000);
 setInterval(() => { if (current === 'schedule' || current === 'asrun') refresh(); }, 5000);
 loadPlayer(); loadDays(); refresh();
+
+// ---------------- break slate
+async function setBreakSlate() {
+  const body = { media_id: val('bsMedia') || null };
+  if (val('bsTitle')) body.title = val('bsTitle');
+  if (val('bsSub')) body.subtitle = val('bsSub');
+  await ctl('break_slate', body);
+}

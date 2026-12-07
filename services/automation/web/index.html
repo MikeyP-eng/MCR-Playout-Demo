@@ -51,6 +51,14 @@
         <button onclick="ctl('break',{seconds:30})">Ad break now 30 s</button>
         <button onclick="ctl('break',{seconds:60})">Ad break now 60 s</button>
       </div>
+      <h4>Break slate <span class="small muted">(plays on the program path when a break is not filled)</span></h4>
+      <div class="row wrap">
+        <input id="bsTitle" placeholder="We'll be right back" size="18">
+        <input id="bsSub" placeholder="Subtitle" size="14">
+        <select id="bsMedia"><option value="">Text slate</option></select>
+        <button onclick="setBreakSlate()">Apply</button>
+        <span id="bsNow" class="small muted"></span>
+      </div>
       <h4>Graphics</h4>
       <div class="row wrap">
         <label><input type="checkbox" id="gLogo" onchange="ctl('graphics',{logo:this.checked})"> Logo</label>
@@ -94,7 +102,7 @@
     <form id="upForm" class="row wrap">
       <input type="file" name="file" required>
       <input name="title" placeholder="Title">
-      <select name="kind"><option>program</option><option>ad</option><option>filler</option></select>
+      <select name="kind"><option>program</option><option>ad</option><option>filler</option><option>slate</option></select>
       <button type="submit">Upload and ingest</button>
       <span id="upMsg" class="muted small"></span>
     </form>
