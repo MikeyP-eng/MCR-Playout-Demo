@@ -171,6 +171,8 @@ def status():
     leaders = [r for r in regions.values() if r.get("role") == "leader"]
     if not leaders:
         alarms.append("No automation region is leader")
+    for a in ((eng or {}).get("secondary") or {}).get("alarms", []):
+        alarms.append(f"Secondary event {a['event']}: {a['what']}")
     return {"time": time.time(), "engine": eng, "regions": regions, "mezzanine": paths,
             "dual_path_ok": len(rcv) == len(paths), "hls": hls, "stitcher": get(f"{STITCHER}/breaks"),
             "alarms": alarms}

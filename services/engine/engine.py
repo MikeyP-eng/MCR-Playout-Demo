@@ -28,6 +28,7 @@ from services.common import config, scte35
 from services.common.config import env
 from .encoder import Encoder
 from .graphics import Graphics, black, slate
+from .secondary import EventRunner
 from .sources import file_source, live_source
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -55,6 +56,7 @@ class PlaylistCache:
     def __init__(self):
         self.lock = threading.Lock()
         self.items, self.starts = [], []
+        self.events, self.events_version = [], 0
         self.source = "none"
         self.epoch = 0
         self.last_ok = 0.0
@@ -74,6 +76,8 @@ class PlaylistCache:
             self.starts = [i["start"] for i in items]
             self.source = source
             self.epoch = pl.get("epoch", 0)
+            self.events = pl.get("events", [])
+            self.events_version += 1
 
     def fetch_once(self):
         best = None
@@ -209,6 +213,16 @@ class Engine:
         self.event_id = int(time.time()) & 0x3FFFFFFF
         self.started = time.time()
         self.encoder = None
+        self.bslate_file = f"{CACHE_DIR}/break-slate.json"
+        self.bslate = {"title": env("BREAK_SLATE_TITLE", "We'll be right back"),
+                       "subtitle": env("BREAK_SLATE_SUBTITLE", config.CHANNEL_NAME), "filename": None}
+        try:
+            self.bslate.update(json.load(open(self.bslate_file)))
+        except (OSError, ValueError):
+            pass
+        self.bslate_src = None
+        self.sec = EventRunner(self, R)
+        self.sec_seen = -1
 
     # ---------------- helpers
     def slate(self, title, sub=""):
@@ -216,6 +230,95 @@ class Engine:
         if k not in self.slates:
             self.slates[k] = slate(W, H, title, sub)
         return self.slates[k]
+
+    # ---------------- break slate (unfilled break time on the program/mezzanine path)
+    def set_break_slate(self, cmd):
+        with self.lock:
+            for k in ("title", "subtitle", "filename", "media_title"):
+                if k in cmd:
+                    self.bslate[k] = cmd[k]
+            if not self.bslate.get("filename"):
+                self.bslate.pop("media_title", None)
+            self._close(self.bslate_src)
+            self.bslate_src = None
+            tmp = self.bslate_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.bslate, f)
+            os.replace(tmp, self.bslate_file)
+            return dict(self.bslate)
+
+    def break_slate_frame(self):
+        """Next frame of the configured break slate: a looping house clip, else the text slate."""
+        fn = self.bslate.get("filename")
+        if fn and os.path.exists(os.path.join(MEDIA_DIR, fn)):
+            s = self.bslate_src
+            if s is None or s.finished():
+                self._close(s)
+                s = self.bslate_src = file_source(os.path.join(MEDIA_DIR, fn), 0, W, H, R, label="break slate")
+            v, a = s.get(wait=0.3 if s.frames_out == 0 else 0.03)
+            if v is not None:
+                return v, a
+            if s.frames_out:
+                return self.last_frame, None
+        return self.slate(self.bslate.get("title") or "We'll be right back", self.bslate.get("subtitle") or ""), None
+
+    def _in_break(self, key):
+        return key[0] == "break" or (self.cur_item or {}).get("role") in ("ad", "break_slate")
+
+    # ---------------- SCTE-35 adapter for secondary events (signal-only breaks)
+    def _scte_send(self, xml):
+        for target in SCTE_TARGETS:
+            host, port = target.rsplit(":", 1)
+            try:
+                self.scte_sock.sendto(xml.encode(), (host, int(port)))
+            except OSError as e:
+                log.warning("SCTE-35 to %s failed: %s", target, e)
+
+    def _sec_ids(self, o):
+        st = self.sec.state.setdefault(o["occ_id"], {"state": None, "history": []})
+        if "splice_id" not in st:
+            self.event_id = (self.event_id + 1) & 0xFFFFFFFF
+            st["splice_id"] = self.event_id
+        return st["splice_id"]
+
+    def _sec_section(self, o, out, duration):
+        eid = self._sec_ids(o)
+        p = o["params"]
+        if p.get("command") == "time_signal":
+            seg = p.get("segmentation", "provider_po")
+            tid = scte35.SEG_TYPES.get(f"{seg}_{'start' if out else 'end'}", 0x34 if out else 0x35)
+            return eid, scte35.time_signal(eid, tid, duration if out else None), \
+                scte35.tsduck_xml_time_signal(eid, tid, duration if out else None)
+        return eid, scte35.splice_insert(eid, out, duration if out else None), \
+            scte35.tsduck_xml(eid, out, duration if out else None)
+
+    def scte_cue(self, o, t):
+        """Cue transmission (ahead of the splice by the lead time): the stitcher and the
+        HLS manifests learn the break and its planned start now."""
+        duration = round(o["stop"] - o["start"], 3)
+        eid, sec, _ = self._sec_section(o, True, duration)
+        body = {"id": eid, "start": o["start"], "duration": duration, "scte35": scte35.to_base64(sec)}
+        threading.Thread(target=lambda: httpx.post(f"{STITCHER_URL}/breaks", json=body, timeout=3), daemon=True).start()
+        self.asrun.log("scte35_cue_sent", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                            "start": o["start"], "slot": duration}, ts=t, splice_event_id=eid,
+                       lead_time=o.get("lead_time", 0), splice_time=o["start"], scte35=scte35.to_base64(sec),
+                       command=o["params"].get("command", "splice_insert"))
+
+    def scte_out(self, o, t):
+        duration = round(o["stop"] - o["start"], 3)
+        eid, sec, xml = self._sec_section(o, True, duration)
+        self._scte_send(xml)
+        self.asrun.log("scte35_out", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                       "start": o["start"], "slot": duration}, ts=t, splice_event_id=eid,
+                       duration=duration, reason="secondary_event", scte35=scte35.to_base64(sec),
+                       command=o["params"].get("command", "splice_insert"))
+
+    def scte_in(self, o, t, early=False):
+        eid, sec, xml = self._sec_section(o, False, None)
+        self._scte_send(xml)
+        self.asrun.log("scte35_in", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                      "start": o["start"], "slot": round(o["stop"] - o["start"], 3)}, ts=t,
+                       splice_event_id=eid, early=early, scte35=scte35.to_base64(sec))
 
     def _open(self, item, t):
         offset = max(0.0, t - item["start"])
@@ -319,15 +422,16 @@ class Engine:
         elif key[0] == "break":
             ov = self.override
             ads = ov["ads"]
-            if ads:
+            if ov.get("slate") or not ads:
+                item = {"id": f"{ov['id']}-slate", "title": "Break slate", "role": "break_slate", "start": t,
+                        "slot": round(ov["until"] - t, 3)}
+                ov["ad_end"] = ov["until"]
+            elif ads:
                 ad = ads[(ov["idx"]) % len(ads)]
                 src = (self.preload.pop("__break0", None) if ov["idx"] == 0 else None) or \
                     file_source(os.path.join(MEDIA_DIR, ad["filename"]), 0, W, H, R, label=ad["title"])
                 item = {**ad, "id": f"{ov['id']}-{ov['idx']}", "start": t, "slot": ad["slot"]}
                 ov["ad_end"] = t + ad["slot"]
-            else:
-                item = {"id": ov["id"], "title": "Break (no ads)", "role": "ad", "start": t, "slot": ov["seconds"]}
-                ov["ad_end"] = ov["until"]
             self.asrun.log("start", item, ts=t, operator_break=True)
         else:
             item = None
@@ -356,12 +460,20 @@ class Engine:
 
     # ---------------- frame pump
     def _frame(self, t):
+        if self.playlist.events_version != self.sec_seen:
+            self.sec_seen = self.playlist.events_version
+            self.sec.load(self.playlist.events, t)
+        self.sec.tick(t)
         key, item = self._target(t)
         # break override: advance to the next ad when the current one's slot ends
         if key[0] == "break" and self.cur_key and self.cur_key[0] == "break" and self.cur_key[1] == key[1]:
             ov = self.override
             if t >= ov.get("ad_end", 0):
                 ov["idx"] += 1
+                ads = ov["ads"]
+                # not enough break left for the next whole ad: slate the rest instead of cutting an ad
+                if ads and t + ads[ov["idx"] % len(ads)]["slot"] > ov["until"] + 0.5 / R:
+                    ov["slate"] = True
                 key = ("break", ov["id"], ov["idx"])
         if key != self.cur_key:
             self._switch(key, item, t)
@@ -377,6 +489,9 @@ class Engine:
                 # live feed down: retry the connection every 5 s, slate meanwhile
                 self._close(src)
                 self.cur_src = src = live_source(src_url(key, self.cur_item), W, H, R, label="live-retry")
+        if v is None and self._in_break(key) and (src is None or src.finished()):
+            # unfilled break time (slate tail, missing ad, ad shorter than its slot): break slate
+            v, a = self.break_slate_frame()
         if v is None:
             if src is None:
                 v = self.slate("Off schedule" if key[0] == "gap" else "Media unavailable",
@@ -453,6 +568,8 @@ class Engine:
             "encoder_alive": self.encoder.alive() if self.encoder else False,
             "graphics": self.graphics.state,
             "pending_break": self.pending_break,
+            "break_slate": self.bslate,
+            "secondary": self.sec.status(now),
             "recent_asrun": self.asrun.recent[-10:],
             "asrun_spooled": len(self.asrun.q),
             "uptime": now - self.started,
@@ -486,6 +603,16 @@ def ret():
 @api.post("/graphics")
 def graphics(body: dict):
     return engine.graphics.set(body)
+
+
+@api.get("/break_slate")
+def break_slate_get():
+    return engine.bslate
+
+
+@api.post("/break_slate")
+def break_slate_set(body: dict):
+    return engine.set_break_slate(body)
 
 
 @api.post("/break")

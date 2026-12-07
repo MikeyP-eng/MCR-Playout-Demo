@@ -15,6 +15,7 @@ class PlayoutAdapter:
     def return_to_schedule(self): ...
     def graphics(self, cmd: dict): ...
     def break_now(self, seconds: int): ...
+    def break_slate(self, cmd): ...
 
 
 class LocalEngineAdapter(PlayoutAdapter):
@@ -43,6 +44,13 @@ class LocalEngineAdapter(PlayoutAdapter):
     def break_now(self, seconds):
         return self._post("/break", {"seconds": seconds})
 
+    def break_slate(self, cmd):
+        if cmd is None:
+            r = httpx.get(f"{self.url}/break_slate", timeout=3)
+            r.raise_for_status()
+            return r.json()
+        return self._post("/break_slate", cmd)
+
 
 class MediaLiveAdapter(PlayoutAdapter):
     """Deployment mapping (not used in the demo):
@@ -50,6 +58,7 @@ class MediaLiveAdapter(PlayoutAdapter):
     return_to_schedule -> InputSwitch back to the engine contribution input
     graphics           -> MotionGraphicsActivate / StaticImageActivate schedule actions
     break_now          -> Scte35SpliceInsert schedule action (immediate)
+    break_slate        -> slate input / StaticImageActivate during unfilled break time
     status             -> DescribeChannel + CloudWatch alerts"""
 
     def __init__(self, channel_id, region):
@@ -58,7 +67,7 @@ class MediaLiveAdapter(PlayoutAdapter):
     def _todo(self, *a, **k):
         raise NotImplementedError("MediaLive adapter is implemented at AWS deployment")
 
-    status = take_live = return_to_schedule = graphics = break_now = _todo
+    status = take_live = return_to_schedule = graphics = break_now = break_slate = _todo
 
 
 def make_adapter():

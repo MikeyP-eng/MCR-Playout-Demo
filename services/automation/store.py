@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS asrun (
   id TEXT PRIMARY KEY, ts REAL, event TEXT, item_id TEXT, title TEXT, media_id TEXT,
   kind TEXT, planned_start REAL, duration REAL, detail TEXT, region TEXT);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS sec_events (id TEXT PRIMARY KEY, asset_id TEXT, data TEXT, updated REAL);
+CREATE TABLE IF NOT EXISTS markers (asset_id TEXT PRIMARY KEY, data TEXT);
+CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, ts REAL, action TEXT, target TEXT, actor TEXT, data TEXT);
 """
 
 
@@ -86,6 +89,53 @@ class Store:
         with self.lock:
             return [r["day"] for r in self.db.execute("SELECT day FROM days ORDER BY day")]
 
+    # ---- secondary events, markers, audit ----------------------------------
+    def list_events(self, asset_id=None):
+        with self.lock:
+            q = "SELECT data FROM sec_events" + (" WHERE asset_id=?" if asset_id else "") + " ORDER BY id"
+            return [json.loads(r["data"]) for r in self.db.execute(q, (asset_id,) if asset_id else ())]
+
+    def get_event(self, eid):
+        with self.lock:
+            r = self.db.execute("SELECT data FROM sec_events WHERE id=?", (eid,)).fetchone()
+            return json.loads(r["data"]) if r else None
+
+    def put_event(self, ev):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO sec_events(id,asset_id,data,updated) VALUES(?,?,?,?)",
+                            (ev["id"], ev["asset_id"], json.dumps(ev), time.time()))
+            self.db.commit()
+            self.bump_version()
+
+    def delete_event(self, eid):
+        with self.lock:
+            self.db.execute("DELETE FROM sec_events WHERE id=?", (eid,))
+            self.db.commit()
+            self.bump_version()
+
+    def get_markers(self, asset_id):
+        with self.lock:
+            r = self.db.execute("SELECT data FROM markers WHERE asset_id=?", (asset_id,)).fetchone()
+            return json.loads(r["data"]) if r else []
+
+    def put_markers(self, asset_id, markers):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO markers(asset_id,data) VALUES(?,?)", (asset_id, json.dumps(markers)))
+            self.db.commit()
+            self.bump_version()
+
+    def add_audit(self, action, target, data, actor="operator"):
+        with self.lock:
+            self.db.execute("INSERT INTO audit(id,ts,action,target,actor,data) VALUES(?,?,?,?,?,?)",
+                            (uuid.uuid4().hex, time.time(), action, target, actor, json.dumps(data)))
+            self.db.commit()
+
+    def list_audit(self, target=None, limit=200):
+        with self.lock:
+            q = "SELECT * FROM audit" + (" WHERE target=?" if target else "") + " ORDER BY ts DESC LIMIT ?"
+            rows = self.db.execute(q, ((target, limit) if target else (limit,)))
+            return [dict(r, data=json.loads(r["data"] or "null")) for r in rows]
+
     # ---- as-run -----------------------------------------------------------
     def add_asrun(self, events, region):
         with self.lock:
@@ -117,6 +167,9 @@ class Store:
                 "days": {d: self.get_day(d) for d in self.list_days()},
                 "asrun": [dict(r) for r in self.db.execute("SELECT * FROM asrun WHERE ts > ?", (time.time() - 3 * 86400,))],
                 "data_version": self.get_meta("data_version", 0),
+                "sec_events": self.list_events(),
+                "markers": {r["asset_id"]: json.loads(r["data"]) for r in self.db.execute("SELECT * FROM markers")},
+                "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit WHERE ts > ?", (time.time() - 7 * 86400,))],
             }
 
     def restore(self, snap):
@@ -131,5 +184,16 @@ class Store:
             for a in snap["asrun"]:
                 self.db.execute("INSERT OR IGNORE INTO asrun(id,ts,event,item_id,title,media_id,kind,planned_start,duration,detail,region) "
                                 "VALUES(:id,:ts,:event,:item_id,:title,:media_id,:kind,:planned_start,:duration,:detail,:region)", a)
+            if "sec_events" in snap:
+                self.db.execute("DELETE FROM sec_events")
+                self.db.execute("DELETE FROM markers")
+                for ev in snap["sec_events"]:
+                    self.db.execute("INSERT INTO sec_events(id,asset_id,data,updated) VALUES(?,?,?,?)",
+                                    (ev["id"], ev["asset_id"], json.dumps(ev), time.time()))
+                for a, mk in snap.get("markers", {}).items():
+                    self.db.execute("INSERT INTO markers(asset_id,data) VALUES(?,?)", (a, json.dumps(mk)))
+                for a in snap.get("audit", []):
+                    self.db.execute("INSERT OR IGNORE INTO audit(id,ts,action,target,actor,data) "
+                                    "VALUES(:id,:ts,:action,:target,:actor,:data)", a)
             self.db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('data_version',?)", (json.dumps(snap["data_version"]),))
             self.db.commit()

@@ -37,7 +37,7 @@ requirement; **Deployment** = needs AWS or partners; **Not in demo**.
 | APP-AUT-30 (no dead air) | Shown: gaps play a filler clip; missing media and failed live show a slate. |
 | APP-ING-09/12 (ingest paths, black/silence QC) | Shown: upload in GUI, normalisation to house format, black and silence detection. |
 | APP-LIV-04/05/06/09 (live resilience, take live, emergency) | Partial: take live / return, scheduled live windows, slate and reconnect when the feed drops. |
-| APP-GFX-14/16 (graphics automation) | Partial: logo, clock, lower third from the GUI/API. HTML5 renderer and Singular: deployment. |
+| APP-GFX-14/16 (graphics automation) | Partial: logo, clock, lower third from the GUI/API, and scheduled as secondary events (lower third, full-screen, logo, countdown) with offsets from asset start/end, markers or other events; see docs/secondary-events.md. HTML5 renderer and Singular: deployment. |
 | APP-MON-06/07 (MCR monitoring, dead-air prevention) | Partial: Status tab and alarms; no multiviewer. |
 | APP-RPT-01/03 (as-run CSV, ad reconciliation) | Shown: as-run with planned vs actual and splice events, CSV export. |
 | APP-API-01..06 (GUI = API, OpenAPI) | Partial: everything the GUI does is an HTTP API; OpenAPI at `/docs` per region. No auth, keys or webhooks. |
