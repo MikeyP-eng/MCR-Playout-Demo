@@ -11,6 +11,19 @@ automation.
 > Everything around it (automation, scheduler, GUI, EPG, as-run, ad logic,
 > monitoring) is the real code and is structured to move to AWS unchanged.
 
+## Run it on Windows
+
+Prerequisites: Windows 10 22H2 or 11, 8 GB RAM, about 15 GB disk, hardware
+virtualization on (Task Manager > Performance > CPU > Virtualization: Enabled), and
+[Docker Desktop](https://www.docker.com/products/docker-desktop/) installed with its
+defaults (WSL 2) and showing "Engine running".
+
+Then double-click **Start-Demo.bat**. It starts Docker Desktop if needed, builds and
+starts everything (first run 5 to 15 minutes), waits for the channel to come on air
+and opens http://localhost:8080. **Check-Demo.bat** prints PASS/FAIL for each part of
+the chain, **Stop-Demo.bat** stops it, **Reset-Demo.bat** wipes the schedule and media.
+[README-WINDOWS.txt](README-WINDOWS.txt) is the step-by-step guide with troubleshooting.
+
 ## Run it on the Chromebook
 
 **1. Turn on Linux** (once): Settings > About ChromeOS > Developers > Linux development
