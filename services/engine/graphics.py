@@ -3,6 +3,7 @@
 Graphics are rendered progressive (RGBA via Pillow) and keyed onto progressive
 frames. When the channel is interlaced, interlacing happens only at encode
 (see encoder.py), which is the approach Brane accepted for INF-CHN-03."""
+import math
 import threading
 import time
 
@@ -42,17 +43,26 @@ class Layer:
         self.uA = (sub(U) * a2).astype(np.uint32)
         self.vA = (sub(V) * a2).astype(np.uint32)
 
-    def blend(self, Yp, Up, Vp):
+    def blend(self, Yp, Up, Vp, k=1.0):
+        """Key the layer onto the frame; k (0..1) scales its opacity (fades)."""
         x, y, w, h = self.x, self.y, self.w, self.h
         H, W = Yp.shape
-        if x + w > W or y + h > H:
+        if x + w > W or y + h > H or k <= 0:
             return
-        reg = Yp[y:y + h, x:x + w]
-        reg[:] = ((reg * self.ia + self.yA) // 255).astype(np.uint8)
         x2, y2, w2, h2 = x // 2, y // 2, w // 2, h // 2
+        if k >= 1:
+            reg = Yp[y:y + h, x:x + w]
+            reg[:] = ((reg * self.ia + self.yA) // 255).astype(np.uint8)
+            for P, A in ((Up, self.uA), (Vp, self.vA)):
+                reg = P[y2:y2 + h2, x2:x2 + w2]
+                reg[:] = ((reg * self.ia2 + A) // 255).astype(np.uint8)
+            return
+        kk = int(k * 256)
+        reg = Yp[y:y + h, x:x + w]
+        reg[:] = ((reg.astype(np.uint32) * (65280 - self.a.astype(np.uint32) * kk) + self.yA * kk) // 65280).astype(np.uint8)
         for P, A in ((Up, self.uA), (Vp, self.vA)):
             reg = P[y2:y2 + h2, x2:x2 + w2]
-            reg[:] = ((reg * self.ia2 + A) // 255).astype(np.uint8)
+            reg[:] = ((reg.astype(np.uint32) * (65280 - self.a2.astype(np.uint32) * kk) + A * kk) // 65280).astype(np.uint8)
 
 
 class Graphics:
@@ -67,6 +77,7 @@ class Graphics:
         self._lt = None
         self._clock = None
         self._clock_sec = None
+        self.overlays = {}   # scheduled secondary-event graphics: key -> overlay dict
 
     def _px(self, v):
         return int(v * self.s)
@@ -112,6 +123,60 @@ class Graphics:
                                  fill="white", anchor="mm")
         return Layer(img, self.W - img.width - self._px(40), self._px(96))
 
+    # ---------------- scheduled overlays (secondary events)
+    def make_layer(self, kind, params, start, stop):
+        """Build the layer for a graphic event; countdown re-renders each second."""
+        if kind == "lower_third":
+            return self._make_lower_third(params.get("title") or "Lower third", params.get("subtitle", ""))
+        if kind == "fullscreen":
+            img = Image.new("RGBA", (self.W, self.H), (8, 30, 70, 235))
+            d = ImageDraw.Draw(img)
+            d.text((self.W // 2, self.H // 2 - self._px(30)), params.get("title") or "", font=font(self._px(56), True),
+                   fill="white", anchor="mm")
+            if params.get("subtitle"):
+                d.text((self.W // 2, self.H // 2 + self._px(40)), params["subtitle"], font=font(self._px(28)),
+                       fill=(190, 210, 240), anchor="mm")
+            return Layer(img, 0, 0)
+        return None
+
+    def _make_countdown(self, label, secs):
+        txt = f"{label}  {secs // 60:d}:{secs % 60:02d}" if label else f"{secs // 60:d}:{secs % 60:02d}"
+        f = font(self._px(26), True)
+        w = int(f.getlength(txt)) + self._px(36)
+        img = Image.new("RGBA", (w, self._px(46)), (180, 20, 40, 220))
+        ImageDraw.Draw(img).text((w // 2, img.height // 2), txt, font=f, fill="white", anchor="mm")
+        return Layer(img, (self.W - w) // 2, self._px(30))
+
+    def overlay_on(self, key, kind, params, start, stop, z=None):
+        z = int(params.get("z", z if z is not None else {"countdown": 30, "lower_third": 40, "fullscreen": 60}.get(kind, 50)))
+        ov = {"kind": kind, "params": params, "start": start, "stop": stop, "z": z,
+              "fade_in": float(params.get("fade_in", 0.5)), "fade_out": float(params.get("fade_out", 0.5)),
+              "layer": self.make_layer(kind, params, start, stop), "sec": None}
+        with self.lock:
+            self.overlays[key] = ov
+
+    def overlay_off(self, key):
+        with self.lock:
+            self.overlays.pop(key, None)
+
+    def _draw_overlays(self, Yp, Up, Vp, now):
+        with self.lock:
+            ovs = sorted(self.overlays.values(), key=lambda o: o["z"])
+        for o in ovs:
+            # fade timing is independent of the event boundaries: fade-in after start, fade-out before stop
+            k = 1.0
+            if o["fade_in"] > 0:
+                k = min(k, max(0.0, (now - o["start"]) / o["fade_in"]))
+            if o["fade_out"] > 0:
+                k = min(k, max(0.0, (o["stop"] - now) / o["fade_out"]))
+            if o["kind"] == "countdown":
+                target = o["params"].get("target_time") or o["stop"]
+                secs = max(0, int(math.ceil(target - now)))
+                if secs != o["sec"]:
+                    o["layer"], o["sec"] = self._make_countdown(o["params"].get("label", ""), secs), secs
+            if o["layer"]:
+                o["layer"].blend(Yp, Up, Vp, k)
+
     def set(self, cmd: dict):
         with self.lock:
             for k in ("logo", "clock", "standin_bug"):
@@ -145,6 +210,8 @@ class Graphics:
             self._clock.blend(Yp, Up, Vp)
         if lt:
             lt.blend(Yp, Up, Vp)
+        if self.overlays:
+            self._draw_overlays(Yp, Up, Vp, now)
         if live:
             self._live.blend(Yp, Up, Vp)
         if st["standin_bug"]:

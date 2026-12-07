@@ -196,6 +196,34 @@ def flatten(store, days):
     return out
 
 
+def asset_frames_for(store, item):
+    """Primary-asset length in frames for event calculation: the clip's frame count, or
+    the scheduled slot for a live window (live has no media end; see events.py)."""
+    if item.get("media_id"):
+        m = store.get_media(item["media_id"])
+        return frames_of(m["duration"]) if m and m.get("duration") else None
+    if item.get("kind") == "live":
+        return int(round(item["slot"] * F))
+    return None
+
+
+def event_occurrences(store, flat):
+    """Wall-clock secondary-event occurrences for a flattened playlist."""
+    from . import events as E
+    by_asset = {}
+    for ev in store.list_events():
+        by_asset.setdefault(ev["asset_id"], []).append(ev)
+    out = []
+    for it in flat:
+        key = E.asset_key(it)
+        evs = by_asset.get(key)
+        if not evs:
+            continue
+        markers = {m["id"]: m["frames"] for m in store.get_markers(key)}
+        out += E.expand(it, evs, asset_frames_for(store, it), markers, F)
+    return sorted(out, key=lambda o: (o["cue_time"], o["start"]))
+
+
 def ensure_days(store, ahead=2):
     """Make sure today and the next `ahead` days have playlists (auto-fill from template)."""
     media = [m for m in store.list_media() if m["status"] == "ready"]

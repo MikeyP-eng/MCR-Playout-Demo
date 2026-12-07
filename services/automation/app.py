@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from services.common import config
 from services.common.config import env
-from . import epg, scheduler
+from . import epg, events as sec, scheduler
 from .adapters import make_adapter
 from .replication import Replicator
 from .store import Store
@@ -370,8 +370,136 @@ def day_regenerate(day: str):
 def playlist(days: int = 3):
     """Flat, absolute-timed playlist (yesterday to today+days-1) for the player's local cache."""
     ds = [scheduler.today(k) for k in range(-1, days)]
+    flat = scheduler.flatten(store, ds)
     return {"generated": time.time(), "region": REGION, "epoch": repl.epoch, "role": repl.role,
-            "data_version": store.get_meta("data_version", 0), "items": scheduler.flatten(store, ds)}
+            "data_version": store.get_meta("data_version", 0), "items": flat,
+            "events": scheduler.event_occurrences(store, flat)}
+
+
+# ---------------------------------------------------------------- secondary events (PRD phase 1/2)
+def _asset_info(asset_id):
+    """(title, frames, is_live) of a primary asset: a library clip or live:<path>."""
+    if asset_id.startswith("live:"):
+        return f"Live window ({asset_id[5:]})", None, True
+    m = store.get_media(asset_id)
+    if not m:
+        raise HTTPException(404, "unknown primary asset")
+    return m["title"], scheduler.frames_of(m["duration"]) if m.get("duration") else None, False
+
+
+def _markers(asset_id):
+    return {m["id"]: m["frames"] for m in store.get_markers(asset_id)}
+
+
+def _event_view(asset_id, evs):
+    title, frames, live = _asset_info(asset_id)
+    # live: preview against a nominal 1 h window; on air the scheduled slot is used
+    calc_frames = frames if not live else 3600 * config.FPS
+    res = sec.resolve(evs, calc_frames, _markers(asset_id), config.FPS)
+    F = config.FPS
+    rows = []
+    for ev in evs:
+        r = res[ev["id"]]
+        rows.append({**ev, "state": sec.state_of(ev, r), "errors": r["errors"], "warnings": r["warnings"],
+                     "calc": None if r["start"] is None else {
+                         "start": sec.fmt_tc(r["start"], F), "stop": sec.fmt_tc(r["stop"], F),
+                         "duration": sec.fmt_tc(r["duration"], F, signed=False) if r["duration"] >= 0 else sec.fmt_tc(r["duration"], F),
+                         "start_frames": r["start"], "stop_frames": r["stop"]}})
+    return {"asset_id": asset_id, "title": title, "live": live, "fps": F, "frames": frames,
+            "duration_tc": sec.fmt_tc(frames, F) if frames else None,
+            "markers": store.get_markers(asset_id), "events": rows,
+            "types": {k: {"resource": v[0], "priority": v[1]} for k, v in sec.EVENT_TYPES.items()},
+            "ref_types": sec.REF_TYPES, "late_policies": sec.LATE_POLICIES}
+
+
+@app.get("/api/events")
+def events_list(asset_id: str):
+    return _event_view(asset_id, store.list_events(asset_id))
+
+
+def _clean_event(body):
+    ev = {k: body.get(k) for k in ("id", "asset_id", "name", "type", "start_ref", "start_offset", "stop_ref",
+                                   "stop_offset", "params", "priority", "enabled", "late_policy", "lead_time",
+                                   "allow_outside", "metadata")}
+    ev["id"] = ev["id"] or sec.new_id()
+    ev["enabled"] = ev["enabled"] is not False
+    ev["late_policy"] = ev["late_policy"] or "execute"
+    ev["params"] = ev["params"] or {}
+    if ev["priority"] in (None, ""):
+        ev.pop("priority")
+    if not ev.get("asset_id"):
+        raise HTTPException(400, "asset_id is required (primary asset)")
+    return {k: v for k, v in ev.items() if v is not None}
+
+
+@app.post("/api/events/calc")
+def events_calc(body: dict):
+    """Preview: calculated start/stop/duration and validation for an unsaved event (FR-030)."""
+    ev = _clean_event(body)
+    others = [e for e in store.list_events(ev["asset_id"]) if e["id"] != ev["id"]]
+    v = _event_view(ev["asset_id"], others + [ev])
+    return next(r for r in v["events"] if r["id"] == ev["id"])
+
+
+@app.post("/api/events")
+def events_save(body: dict):
+    ev = _clean_event(body)
+    before = store.get_event(ev["id"])
+    store.put_event(ev)
+    store.add_audit("event_update" if before else "event_create", ev["id"], {"before": before, "after": ev})
+    return events_list(ev["asset_id"])
+
+
+@app.post("/api/events/{eid}/enable")
+def events_enable(eid: str, body: dict):
+    ev = store.get_event(eid)
+    if not ev:
+        raise HTTPException(404, "unknown event")
+    ev["enabled"] = bool(body.get("enabled", True))
+    store.put_event(ev)
+    store.add_audit("event_enable" if ev["enabled"] else "event_disable", eid, {"after": ev})
+    return events_list(ev["asset_id"])
+
+
+@app.delete("/api/events/{eid}")
+def events_delete(eid: str):
+    ev = store.get_event(eid)
+    if not ev:
+        raise HTTPException(404, "unknown event")
+    store.delete_event(eid)
+    store.add_audit("event_delete", eid, {"before": ev})
+    return events_list(ev["asset_id"])
+
+
+@app.put("/api/markers/{asset_id}")
+def markers_put(asset_id: str, body: dict):
+    """body: {markers: [{id?, name, tc}]}; tc in any offset format, measured from asset start."""
+    _asset_info(asset_id)
+    out = []
+    for m in body.get("markers", []):
+        try:
+            frames = sec.parse_offset(m.get("tc"), config.FPS)
+        except ValueError as e:
+            raise HTTPException(400, f"marker {m.get('name')}: {e}")
+        out.append({"id": m.get("id") or "mk-" + uuid.uuid4().hex[:8], "name": m.get("name") or "marker",
+                    "tc": sec.fmt_tc(frames, config.FPS), "frames": frames})
+    before = store.get_markers(asset_id)
+    store.put_markers(asset_id, sorted(out, key=lambda m: m["frames"]))
+    store.add_audit("markers_update", asset_id, {"before": before, "after": out})
+    return events_list(asset_id)
+
+
+@app.get("/api/audit")
+def audit(target: str | None = None):
+    return store.list_audit(target)
+
+
+@app.get("/api/events/upcoming")
+def events_upcoming(hours: float = 6):
+    """Calculated wall-clock occurrences on the schedule (what the engine will run)."""
+    now = time.time()
+    flat = scheduler.flatten(store, [scheduler.today(k) for k in range(-1, 2)])
+    return [o for o in scheduler.event_occurrences(store, flat) if o["stop"] >= now - 60 and o["cue_time"] <= now + hours * 3600]
 
 
 # ---------------------------------------------------------------- as-run

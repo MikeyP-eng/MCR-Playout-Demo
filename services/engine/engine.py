@@ -28,6 +28,7 @@ from services.common import config, scte35
 from services.common.config import env
 from .encoder import Encoder
 from .graphics import Graphics, black, slate
+from .secondary import EventRunner
 from .sources import file_source, live_source
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -55,6 +56,7 @@ class PlaylistCache:
     def __init__(self):
         self.lock = threading.Lock()
         self.items, self.starts = [], []
+        self.events, self.events_version = [], 0
         self.source = "none"
         self.epoch = 0
         self.last_ok = 0.0
@@ -74,6 +76,8 @@ class PlaylistCache:
             self.starts = [i["start"] for i in items]
             self.source = source
             self.epoch = pl.get("epoch", 0)
+            self.events = pl.get("events", [])
+            self.events_version += 1
 
     def fetch_once(self):
         best = None
@@ -217,6 +221,8 @@ class Engine:
         except (OSError, ValueError):
             pass
         self.bslate_src = None
+        self.sec = EventRunner(self, R)
+        self.sec_seen = -1
 
     # ---------------- helpers
     def slate(self, title, sub=""):
@@ -258,6 +264,61 @@ class Engine:
 
     def _in_break(self, key):
         return key[0] == "break" or (self.cur_item or {}).get("role") in ("ad", "break_slate")
+
+    # ---------------- SCTE-35 adapter for secondary events (signal-only breaks)
+    def _scte_send(self, xml):
+        for target in SCTE_TARGETS:
+            host, port = target.rsplit(":", 1)
+            try:
+                self.scte_sock.sendto(xml.encode(), (host, int(port)))
+            except OSError as e:
+                log.warning("SCTE-35 to %s failed: %s", target, e)
+
+    def _sec_ids(self, o):
+        st = self.sec.state.setdefault(o["occ_id"], {"state": None, "history": []})
+        if "splice_id" not in st:
+            self.event_id = (self.event_id + 1) & 0xFFFFFFFF
+            st["splice_id"] = self.event_id
+        return st["splice_id"]
+
+    def _sec_section(self, o, out, duration):
+        eid = self._sec_ids(o)
+        p = o["params"]
+        if p.get("command") == "time_signal":
+            seg = p.get("segmentation", "provider_po")
+            tid = scte35.SEG_TYPES.get(f"{seg}_{'start' if out else 'end'}", 0x34 if out else 0x35)
+            return eid, scte35.time_signal(eid, tid, duration if out else None), \
+                scte35.tsduck_xml_time_signal(eid, tid, duration if out else None)
+        return eid, scte35.splice_insert(eid, out, duration if out else None), \
+            scte35.tsduck_xml(eid, out, duration if out else None)
+
+    def scte_cue(self, o, t):
+        """Cue transmission (ahead of the splice by the lead time): the stitcher and the
+        HLS manifests learn the break and its planned start now."""
+        duration = round(o["stop"] - o["start"], 3)
+        eid, sec, _ = self._sec_section(o, True, duration)
+        body = {"id": eid, "start": o["start"], "duration": duration, "scte35": scte35.to_base64(sec)}
+        threading.Thread(target=lambda: httpx.post(f"{STITCHER_URL}/breaks", json=body, timeout=3), daemon=True).start()
+        self.asrun.log("scte35_cue_sent", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                            "start": o["start"], "slot": duration}, ts=t, splice_event_id=eid,
+                       lead_time=o.get("lead_time", 0), splice_time=o["start"], scte35=scte35.to_base64(sec),
+                       command=o["params"].get("command", "splice_insert"))
+
+    def scte_out(self, o, t):
+        duration = round(o["stop"] - o["start"], 3)
+        eid, sec, xml = self._sec_section(o, True, duration)
+        self._scte_send(xml)
+        self.asrun.log("scte35_out", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                       "start": o["start"], "slot": duration}, ts=t, splice_event_id=eid,
+                       duration=duration, reason="secondary_event", scte35=scte35.to_base64(sec),
+                       command=o["params"].get("command", "splice_insert"))
+
+    def scte_in(self, o, t, early=False):
+        eid, sec, xml = self._sec_section(o, False, None)
+        self._scte_send(xml)
+        self.asrun.log("scte35_in", {"id": o["occ_id"], "title": o["name"], "role": "scte35_break",
+                                      "start": o["start"], "slot": round(o["stop"] - o["start"], 3)}, ts=t,
+                       splice_event_id=eid, early=early, scte35=scte35.to_base64(sec))
 
     def _open(self, item, t):
         offset = max(0.0, t - item["start"])
@@ -399,6 +460,10 @@ class Engine:
 
     # ---------------- frame pump
     def _frame(self, t):
+        if self.playlist.events_version != self.sec_seen:
+            self.sec_seen = self.playlist.events_version
+            self.sec.load(self.playlist.events, t)
+        self.sec.tick(t)
         key, item = self._target(t)
         # break override: advance to the next ad when the current one's slot ends
         if key[0] == "break" and self.cur_key and self.cur_key[0] == "break" and self.cur_key[1] == key[1]:
@@ -504,6 +569,7 @@ class Engine:
             "graphics": self.graphics.state,
             "pending_break": self.pending_break,
             "break_slate": self.bslate,
+            "secondary": self.sec.status(now),
             "recent_asrun": self.asrun.recent[-10:],
             "asrun_spooled": len(self.asrun.q),
             "uptime": now - self.started,

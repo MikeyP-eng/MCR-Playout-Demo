@@ -14,6 +14,7 @@
     <button data-tab="onair" class="active">On air</button>
     <button data-tab="schedule">Schedule</button>
     <button data-tab="media">Media</button>
+    <button data-tab="events">Secondary events</button>
     <button data-tab="asrun">As-run</button>
     <button data-tab="epg">EPG</button>
     <button data-tab="status">Status <span id="alarmBadge" class="badge hidden">0</span></button>
@@ -70,6 +71,8 @@
         <button onclick="ctl('graphics',{lower_third:{title:val('ltTitle'),subtitle:val('ltSub')}})">Show</button>
         <button onclick="ctl('graphics',{lower_third:null})">Hide</button>
       </div>
+      <h4>Secondary events (live)</h4>
+      <div id="secLive" class="small"></div>
       <h4>Automation regions</h4>
       <div id="regions"></div>
     </div>
@@ -111,6 +114,46 @@
 </section>
 
 <!-- AS-RUN -->
+<section id="events" class="tab">
+  <div class="card">
+    <div class="row between wrap">
+      <h3>Secondary events <span class="muted small">relative to a primary asset: start and stop each = reference point + signed offset (frames, timecode, or seconds)</span></h3>
+      <div class="row"><label class="small muted">Primary asset</label><select id="evAsset" onchange="refreshEvents()"></select></div>
+    </div>
+    <div id="evHead" class="small muted"></div>
+    <div id="evTimeline"></div>
+    <div class="tablewrap"><table id="evTbl"><thead><tr><th>State</th><th>Name</th><th>Type</th><th>Start</th><th>Stop</th><th>Calc start</th><th>Calc stop</th><th>Duration</th><th>Prio</th><th>Late</th><th>Checks</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+  <div class="row wrap" style="align-items:flex-start">
+    <div class="card" style="flex:2;min-width:520px">
+      <h3 id="evFormTitle">New event</h3>
+      <input type="hidden" id="evId">
+      <div class="row wrap">
+        <input id="evName" placeholder="Event name" size="22">
+        <select id="evType" onchange="evTypeChanged()"></select>
+        <label class="small"><input type="checkbox" id="evEnabled" checked> Enabled</label>
+      </div>
+      <div class="row wrap"><b class="small" style="width:40px">Start</b><select id="evSRef" class="evref"></select><select id="evSRefId"></select><input id="evSOff" value="+00:00:10:00" size="13" title="+/- HH:MM:SS:FF, MM:SS, 12f, 4.5s"></div>
+      <div class="row wrap"><b class="small" style="width:40px">Stop</b><select id="evERef" class="evref"></select><select id="evERefId"></select><input id="evEOff" value="+00:00:20:00" size="13"></div>
+      <div class="row wrap">
+        <label class="small">Priority <input id="evPrio" size="4" placeholder="auto"></label>
+        <label class="small">Late policy <select id="evLate"></select></label>
+        <label class="small" id="evLeadWrap">SCTE-35 lead time <input id="evLead" size="6" value="4s"></label>
+      </div>
+      <div class="row wrap" id="evParams"></div>
+      <div id="evPreview" class="small"></div>
+      <div class="row"><button onclick="saveEvent()">Save</button><button onclick="resetEventForm()">New</button></div>
+    </div>
+    <div class="card" style="flex:1;min-width:280px">
+      <h3>Markers on this asset</h3>
+      <div id="mkList"></div>
+      <div class="row wrap"><input id="mkName" placeholder="Marker name" size="12"><input id="mkTc" placeholder="00:00:20:00" size="11"><button onclick="addMarker()">Add</button></div>
+      <h4>Change log</h4>
+      <div id="evAudit" class="small" style="max-height:220px;overflow:auto"></div>
+    </div>
+  </div>
+</section>
+
 <section id="asrun" class="tab">
   <div class="card">
     <div class="row between"><h3>As-run log</h3><a id="csvLink" href="/api/asrun.csv">Download CSV</a></div>
