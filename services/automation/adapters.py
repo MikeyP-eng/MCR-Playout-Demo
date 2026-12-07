@@ -16,6 +16,9 @@ class PlayoutAdapter:
     def graphics(self, cmd: dict): ...
     def break_now(self, seconds: int): ...
     def break_slate(self, cmd): ...
+    def take_next(self, at: float): ...
+    def hold(self, on: bool): ...
+    def rescue(self, on: bool): ...
 
 
 class LocalEngineAdapter(PlayoutAdapter):
@@ -51,6 +54,15 @@ class LocalEngineAdapter(PlayoutAdapter):
             return r.json()
         return self._post("/break_slate", cmd)
 
+    def take_next(self, at):
+        return self._post("/take_next", {"at": at})
+
+    def hold(self, on):
+        return self._post("/hold", {"on": on})
+
+    def rescue(self, on):
+        return self._post("/rescue", {"on": on})
+
 
 class MediaLiveAdapter(PlayoutAdapter):
     """Deployment mapping (not used in the demo):
@@ -59,6 +71,11 @@ class MediaLiveAdapter(PlayoutAdapter):
     graphics           -> MotionGraphicsActivate / StaticImageActivate schedule actions
     break_now          -> Scte35SpliceInsert schedule action (immediate)
     break_slate        -> slate input / StaticImageActivate during unfilled break time
+    take_next          -> engine: next item at the given GOP boundary (playlist push); MediaLive
+                          follows the engine output, nothing to schedule there
+    hold               -> engine hold (the in-house engine owns sequencing)
+    rescue             -> InputSwitch to the rescue input (input failover pair with the rescue
+                          loop as secondary), plus engine rescue on its own faults
     status             -> DescribeChannel + CloudWatch alerts"""
 
     def __init__(self, channel_id, region):
@@ -67,7 +84,7 @@ class MediaLiveAdapter(PlayoutAdapter):
     def _todo(self, *a, **k):
         raise NotImplementedError("MediaLive adapter is implemented at AWS deployment")
 
-    status = take_live = return_to_schedule = graphics = break_now = break_slate = _todo
+    status = take_live = return_to_schedule = graphics = break_now = break_slate = take_next = hold = rescue = _todo
 
 
 def make_adapter():

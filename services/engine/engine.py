@@ -57,6 +57,7 @@ class PlaylistCache:
         self.lock = threading.Lock()
         self.items, self.starts = [], []
         self.events, self.events_version = [], 0
+        self.rescue = []
         self.source = "none"
         self.epoch = 0
         self.last_ok = 0.0
@@ -77,6 +78,7 @@ class PlaylistCache:
             self.source = source
             self.epoch = pl.get("epoch", 0)
             self.events = pl.get("events", [])
+            self.rescue = pl.get("rescue", [])
             self.events_version += 1
 
     def fetch_once(self):
@@ -221,6 +223,9 @@ class Engine:
         except (OSError, ValueError):
             pass
         self.bslate_src = None
+        self.rescue_src, self.rescue_file, self.rescue_idx = None, None, 0
+        self.rescue_reason, self.rescue_since, self.rescue_title = None, None, None
+        self.src_frame_t = 0.0
         self.sec = EventRunner(self, R)
         self.sec_seen = -1
 
@@ -261,6 +266,54 @@ class Engine:
             if s.frames_out:
                 return self.last_frame, None
         return self.slate(self.bslate.get("title") or "We'll be right back", self.bslate.get("subtitle") or ""), None
+
+    # ---------------- rescue content (playlist hole, playout fault, or operator "Rescue now")
+    def _rescue_clips(self):
+        return [c for c in self.playlist.rescue if c.get("filename") and os.path.exists(os.path.join(MEDIA_DIR, c["filename"]))]
+
+    def _rescue_open(self):
+        clips = self._rescue_clips()
+        if not clips:
+            return None
+        c = clips[self.rescue_idx % len(clips)]
+        self.rescue_idx += 1
+        self._close(self.rescue_src)
+        self.rescue_file, self.rescue_title = c["filename"], c["title"]
+        self.rescue_src = file_source(os.path.join(MEDIA_DIR, c["filename"]), 0, W, H, R, label="rescue: " + c["title"])
+        return self.rescue_src
+
+    def _rescue_warm(self):
+        """Keep the rescue decoder open and primed so a fault switches on the next frame."""
+        clips = self._rescue_clips()
+        files = {c["filename"] for c in clips}
+        if self.rescue_src is not None and (self.rescue_file not in files or self.rescue_src.finished()):
+            self._close(self.rescue_src)
+            self.rescue_src = None
+        if self.rescue_src is None and clips:
+            self._rescue_open()
+
+    def rescue_frame(self, t, reason):
+        if self.rescue_reason is None:
+            self.rescue_since = t
+            self.asrun.log("rescue_start", self.cur_item, ts=t, reason=reason, clip=self.rescue_title)
+            log.warning("rescue on air: %s", reason)
+        self.rescue_reason = reason
+        s = self.rescue_src
+        if s is None or s.finished():
+            s = self._rescue_open()
+        if s is not None:
+            v, a = s.get(wait=0.3 if s.frames_out == 0 else 0.03)
+            if v is not None:
+                return v, a
+            if s.frames_out:
+                return self.last_frame, None
+        return self.slate("Please stand by", config.CHANNEL_NAME), None
+
+    def _rescue_end(self, t):
+        if self.rescue_reason is not None:
+            self.asrun.log("rescue_end", self.cur_item, ts=t, reason=self.rescue_reason,
+                           seconds=round(t - self.rescue_since, 3), clip=self.rescue_title)
+            self.rescue_reason = self.rescue_since = None
 
     def _in_break(self, key):
         return key[0] == "break" or (self.cur_item or {}).get("role") in ("ad", "break_slate")
@@ -368,6 +421,47 @@ class Engine:
             self.override = None
         return {"ok": True, "mode": "schedule"}
 
+    def hold(self, on):
+        """Hold the on-air playlist item: the next item waits for Take Next (or release)."""
+        with self.lock:
+            ov = self.override
+            if on:
+                if ov and ov["kind"] == "hold":
+                    return {"ok": True, "mode": "hold", "item": ov["item"], "since": ov["since"]}
+                if ov or not self.cur_key or self.cur_key[0] != "item":
+                    return {"ok": False, "error": "hold works on a playlist item in schedule mode"}
+                self.override = {"kind": "hold", "key": self.cur_key, "item": self.cur_item,
+                                 "since": time.time(), "until": None}
+                self.asrun.log("hold", self.cur_item)
+                return {"ok": True, "mode": "hold", "item": self.cur_item, "since": self.override["since"]}
+            if ov and ov["kind"] == "hold":
+                self.override = None
+                self.asrun.log("hold_release", ov["item"], held_s=round(time.time() - ov["since"], 3))
+            return {"ok": True, "mode": "schedule"}
+
+    def take_next(self, at):
+        """Automation moved the next item to `at` (a GOP boundary): pull the new playlist
+        now, and if holding, release the hold exactly there."""
+        try:
+            self.playlist.fetch_once()
+        except Exception as e:
+            log.warning("take next: playlist fetch failed: %s", e)
+        with self.lock:
+            ov = self.override
+            if ov and ov["kind"] == "hold":
+                ov["until"] = at
+            self.asrun.log("take_next", self.cur_item, at=at, in_s=round(at - time.time(), 3))
+        return {"ok": True, "at": at, "in_s": round(at - time.time(), 3)}
+
+    def rescue(self, on):
+        with self.lock:
+            if on:
+                self.override = {"kind": "rescue", "since": time.time()}
+                return {"ok": True, "mode": "rescue", "clips": [c["title"] for c in self._rescue_clips()]}
+            if self.override and self.override["kind"] == "rescue":
+                self.override = None
+            return {"ok": True, "mode": "schedule"}
+
     def break_now(self, seconds):
         seconds = max(config.GOP_SECONDS, int(seconds) // config.GOP_SECONDS * config.GOP_SECONDS)
         with self.lock:
@@ -396,6 +490,14 @@ class Engine:
                 self.override = ov = None
             else:
                 return ("break", ov["id"], ov["idx"]), None
+        if ov and ov["kind"] == "rescue":
+            return ("rescue",), None
+        if ov and ov["kind"] == "hold":
+            if ov.get("until") and t >= ov["until"] - 0.5 / R:
+                self.override = ov = None
+                self.asrun.log("hold_release", self.cur_item, ts=t, take_next=True)
+            else:
+                return ov["key"], ov["item"]
         if ov and ov["kind"] == "live":
             return ("live", ov["path"]), None
         item = self.playlist.at(t)
@@ -433,6 +535,13 @@ class Engine:
                 item = {**ad, "id": f"{ov['id']}-{ov['idx']}", "start": t, "slot": ad["slot"]}
                 ov["ad_end"] = t + ad["slot"]
             self.asrun.log("start", item, ts=t, operator_break=True)
+        elif key[0] == "rescue":
+            item = {"id": "rescue-manual", "title": "Rescue (operator)", "role": "rescue", "start": t, "slot": None}
+            self.asrun.log("start", item, ts=t, operator=True)
+        elif self._rescue_clips():
+            # playlist hole: rescue content covers it
+            item = {"id": "rescue-gap", "title": "Rescue: playlist hole", "role": "rescue", "start": t, "slot": None}
+            self.asrun.log("gap", item, ts=t, rescue=True)
         else:
             item = None
             filler = self.playlist.fillers()
@@ -444,10 +553,13 @@ class Engine:
             self.asrun.log("gap", item, ts=t, filler=bool(item))
         self._close(prev_src)
         self.cur_key, self.cur_item, self.cur_src = key, item, src
+        self.src_frame_t = t
 
     def _preload(self, t):
         nxt = self.playlist.next_after(t)
-        if nxt and nxt["start"] - t < 2.5 and nxt["id"] not in self.preload and not self.override:
+        self._rescue_warm()
+        holding = (self.override or {}).get("kind") == "hold"
+        if nxt and nxt["start"] - t < 2.5 and nxt["id"] not in self.preload and (not self.override or holding):
             src = self._open(nxt, nxt["start"])
             if src:
                 self.preload[nxt["id"]] = src
@@ -455,7 +567,7 @@ class Engine:
             if k == "__break0":
                 continue
             it = self.playlist.at(t + 3)
-            if (not it or it["id"] != k) and (not nxt or nxt["id"] != k):
+            if (not it or it["id"] != k) and (not nxt or nxt["id"] != k) and not holding:
                 self._close(self.preload.pop(k))
 
     # ---------------- frame pump
@@ -481,14 +593,33 @@ class Engine:
         src = self.cur_src
         v = a = None
         live = key[0] == "live" or (self.cur_item or {}).get("role") == "live"
-        if src is not None:
+        rescue = "operator: rescue now" if key[0] == "rescue" else \
+            "playlist hole" if key[0] == "gap" and (self.cur_item or {}).get("role") == "rescue" else None
+        if src is not None and rescue is None:
             # first frame of a file: allow the decoder time to start (the loop catches up after)
             wait = 0.0 if src.live else (0.3 if src.frames_out == 0 else 0.03)
+            if self.rescue_reason or t - self.src_frame_t > 0.5:
+                wait = 0.0  # source already failing: do not let it hold up the frame loop
             v, a = src.get(wait=wait)
             if v is None and src.live and not src.alive() and time.time() - src.started > 5:
                 # live feed down: retry the connection every 5 s, slate meanwhile
                 self._close(src)
                 self.cur_src = src = live_source(src_url(key, self.cur_item), W, H, R, label="live-retry")
+            if v is not None:
+                self.src_frame_t = t
+        if v is None and rescue is None and not self._in_break(key) and self._rescue_clips():
+            # playout faults: rescue content instead of a slate or a frozen frame
+            title = (self.cur_item or {}).get("title", "")
+            if key[0] == "item" and src is None and (item or {}).get("kind") != "live":
+                rescue = f"media unavailable: {title}"
+            elif src is not None and not src.live and not src.finished() and t - self.src_frame_t > 1.0:
+                rescue = f"decoder stalled: {title}"
+            elif src is not None and src.live and t - self.src_frame_t > 3.0:
+                rescue = f"live source lost: {title}"
+        if rescue:
+            v, a = self.rescue_frame(t, rescue)
+        else:
+            self._rescue_end(t)
         if v is None and self._in_break(key) and (src is None or src.finished()):
             # unfilled break time (slate tail, missing ad, ad shorter than its slot): break slate
             v, a = self.break_slate_frame()
@@ -503,6 +634,8 @@ class Engine:
                 self._close(src)
                 self.cur_src = file_source(os.path.join(MEDIA_DIR, self.cur_item["filename"]), 0, W, H, R, label="gap filler")
                 v = self.last_frame
+            elif src.finished() and (self.override or {}).get("kind") == "hold":
+                v = self.last_frame  # held past the end of the clip: freeze on its last frame
             elif src.finished():
                 v = self.black  # clip shorter than its slot: pad with black
             else:
@@ -554,8 +687,11 @@ class Engine:
             "standin": True,
             "time": now,
             "mode": (self.override or {}).get("kind", "schedule"),
+            "hold": {k: (self.override or {}).get(k) for k in ("since", "until")} if (self.override or {}).get("kind") == "hold" else None,
+            "rescue": {"active": self.rescue_reason is not None, "reason": self.rescue_reason, "since": self.rescue_since,
+                       "clip": self.rescue_title, "clips": [c["title"] for c in self.playlist.rescue]},
             "on_air": {k: it.get(k) for k in ("id", "title", "role", "start", "slot", "media_id")} if it else None,
-            "next": {k: nxt.get(k) for k in ("id", "title", "role", "start", "slot")} if nxt else None,
+            "next": {k: nxt.get(k) for k in ("id", "title", "role", "start", "slot", "media_id", "kind", "live_path")} if nxt else None,
             "playlist_source": self.playlist.source,
             "playlist_epoch": self.playlist.epoch,
             "regions": self.playlist.regions,
@@ -613,6 +749,21 @@ def break_slate_get():
 @api.post("/break_slate")
 def break_slate_set(body: dict):
     return engine.set_break_slate(body)
+
+
+@api.post("/hold")
+def hold(body: dict):
+    return engine.hold(bool(body.get("on", True)))
+
+
+@api.post("/take_next")
+def take_next(body: dict):
+    return engine.take_next(float(body["at"]))
+
+
+@api.post("/rescue")
+def rescue(body: dict):
+    return engine.rescue(bool(body.get("on", True)))
 
 
 @api.post("/break")

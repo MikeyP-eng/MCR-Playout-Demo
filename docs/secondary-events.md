@@ -14,7 +14,7 @@ Status key: **Done** = built and tested in the local demo. **Partial** = built, 
 | API: events, calculated preview, markers, change log, upcoming occurrences | `services/automation/app.py` (`/api/events*`, `/api/markers/*`, `/api/audit`) |
 | Orchestration (PRD component 2): lifecycle, late policy, priority and pre-emption, logging | `services/engine/secondary.py` |
 | Execution adapters (PRD component 3): SCTE-35 (splice_insert / time_signal + segmentation_descriptor, out and in), logo, lower third, countdown, full-screen, with fades and z-order | `services/engine/engine.py`, `services/engine/graphics.py`, `services/common/scte35.py` |
-| GUI: Secondary events tab (editor, calculated preview, timeline, markers, change log); live status on the On air tab | `services/automation/web/` |
+| GUI: Secondary events tab (editor, calculated preview, timeline, markers, change log); live status on the Playout tab | `services/automation/web/` |
 | Acceptance tests (pure): `python3 -m tests.test_events` | `tests/test_events.py` |
 
 ## Requirement cross-check
@@ -46,7 +46,7 @@ Status key: **Done** = built and tested in the local demo. **Partial** = built, 
 | FR-023 | Late events: execute, skip, cancel, flag | Gap | Done (flag raises a monitoring alarm) |
 | FR-024 | Overlaps, priority, resource conflicts | Gap | Done: per-resource priority, pre-emption, warnings at edit time |
 | FR-025 | Cancellation before and during execution | Gap | Done: a running break ends with SCTE-35 IN, graphics are taken off |
-| FR-026 | Failed/missed detection, exposed to monitoring | APP-MON-* | Done (status API, On air panel, monitor alarms) |
+| FR-026 | Failed/missed detection, exposed to monitoring | APP-MON-* | Done (status API, Playout panel, monitor alarms) |
 | FR-027 | Execution log and audit | APP-RPT-01, APP-AUT-46 | Done (as-run + change log) |
 | FR-028 | One configuration screen for all types | APP-GUI-14 | Done |
 | FR-029 | Timeline: asset, markers, events, overlaps, SCTE-35 cues | Gap | Done (basic) |

@@ -11,9 +11,9 @@
 <header>
   <div class="brand">MCR Cloud Playout <span class="muted">local demo</span></div>
   <nav id="tabs">
-    <button data-tab="onair" class="active">On air</button>
+    <button data-tab="onair" class="active">Playout</button>
     <button data-tab="schedule">Schedule</button>
-    <button data-tab="media">Media</button>
+    <button data-tab="media">Library</button>
     <button data-tab="events">Secondary events</button>
     <button data-tab="asrun">As-run</button>
     <button data-tab="epg">EPG</button>
@@ -24,92 +24,141 @@
 <div class="standin">Playout engine in this demo is a <b>stand-in</b> (ffmpeg), not the in-house engine. Scheduler, GUI, EPG, as-run and ad logic are the real code.</div>
 
 <main>
-<!-- ON AIR -->
+<!-- PLAYOUT -->
 <section id="onair" class="tab active">
-  <div class="grid2">
-    <div class="card">
-      <div class="row between">
-        <h3>Preview</h3>
-        <select id="streamSel">
-          <option value="/hls/master.m3u8">Origin HLS</option>
-          <option value="/cue/master.m3u8">HLS + SCTE-35 cues</option>
-          <option value="/ssai/master.m3u8">Viewer HLS with ad insertion</option>
-        </select>
+  <div class="grid3">
+    <div>
+      <div class="card">
+        <div class="row between">
+          <h3>Program</h3>
+          <select id="streamSel">
+            <option value="webrtc">Program, WebRTC (low latency)</option>
+            <option value="/hls/master.m3u8">Origin HLS</option>
+            <option value="/cue/master.m3u8">HLS + SCTE-35 cues</option>
+            <option value="/ssai/master.m3u8">Viewer HLS with ad insertion</option>
+          </select>
+        </div>
+        <video id="player" controls muted playsinline></video>
+        <div class="muted small" id="playerInfo">Starts muted; click the speaker to hear audio.</div>
       </div>
-      <video id="player" controls muted playsinline></video>
-      <div class="muted small" id="playerInfo">Starts muted; click the speaker to hear audio.</div>
+      <div class="card">
+        <div class="row between"><h3>Coming up</h3><span id="cuWhen" class="cd"></span></div>
+        <div id="cuTitle" class="next"></div>
+        <video id="cuPlayer" controls muted playsinline preload="metadata"></video>
+        <div id="cuInfo" class="small muted"></div>
+      </div>
     </div>
-    <div class="card">
-      <h3>On air</h3>
-      <div id="nowBox" class="now"></div>
-      <div id="nextBox" class="next"></div>
-      <div class="row wrap">
-        <input id="livePath" value="live1" size="8" title="SRT/RTMP path published to MediaMTX">
-        <button class="danger" onclick="ctl('take_live',{path:val('livePath')})">Take live</button>
-        <button onclick="ctl('return')">Return to schedule</button>
+
+    <div>
+      <div class="card">
+        <h3>On air</h3>
+        <div id="nowBox" class="now"></div>
+        <div id="nextBox" class="next"></div>
+        <div class="row wrap transport">
+          <button id="btnTakeNext" class="take" onclick="takeNext()" title="End the on-air item at the next 2 s boundary and start the next one; the rest of the day moves up">Take Next</button>
+          <button id="btnHold" onclick="toggleHold()" title="Keep the on-air item; the next item waits for Take Next">Hold</button>
+          <button id="btnRescue" class="warnbtn" onclick="toggleRescue()" title="Put the rescue content on air now">Rescue now</button>
+        </div>
+        <div class="row wrap">
+          <input id="livePath" value="live1" size="8" title="SRT/RTMP path published to MediaMTX">
+          <button class="danger" onclick="ctl('take_live',{path:val('livePath')})">Take Live</button>
+          <button onclick="ctl('return')">Return to schedule</button>
+          <button onclick="ctl('break',{seconds:30})">Ad break 30 s</button>
+          <button onclick="ctl('break',{seconds:60})">Ad break 60 s</button>
+        </div>
       </div>
-      <div class="row wrap">
-        <button onclick="ctl('break',{seconds:30})">Ad break now 30 s</button>
-        <button onclick="ctl('break',{seconds:60})">Ad break now 60 s</button>
+      <div class="card">
+        <div class="row between"><h3>Rest of today</h3><span class="small muted" id="rodInfo"></span></div>
+        <div class="tablewrap short"><table id="rodTbl"><thead><tr><th></th><th>Start</th><th>In</th><th>Title</th><th>Type</th><th>Dur</th><th>Ready</th></tr></thead><tbody></tbody></table></div>
       </div>
-      <h4>Break slate <span class="small muted">(plays on the program path when a break is not filled)</span></h4>
-      <div class="row wrap">
-        <input id="bsTitle" placeholder="We'll be right back" size="18">
-        <input id="bsSub" placeholder="Subtitle" size="14">
-        <select id="bsMedia"><option value="">Text slate</option></select>
-        <button onclick="setBreakSlate()">Apply</button>
-        <span id="bsNow" class="small muted"></span>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="row between"><h3>Readiness</h3><span id="rdSummary" class="small"></span></div>
+        <div id="rdChannel" class="small"></div>
+        <h4>Next 3 hours: items needing attention</h4>
+        <div id="rdItems" class="small" style="max-height:200px;overflow:auto"></div>
       </div>
-      <h4>Graphics</h4>
-      <div class="row wrap">
-        <label><input type="checkbox" id="gLogo" onchange="ctl('graphics',{logo:this.checked})"> Logo</label>
-        <label><input type="checkbox" id="gClock" onchange="ctl('graphics',{clock:this.checked})"> Clock</label>
+      <div class="card">
+        <h3>Graphics</h3>
+        <div class="row wrap">
+          <label><input type="checkbox" id="gLogo" onchange="ctl('graphics',{logo:this.checked})"> Logo</label>
+          <label><input type="checkbox" id="gClock" onchange="ctl('graphics',{clock:this.checked})"> Clock</label>
+        </div>
+        <div class="row wrap">
+          <input id="ltTitle" placeholder="Lower third title" size="16">
+          <input id="ltSub" placeholder="Subtitle" size="12">
+          <button onclick="ctl('graphics',{lower_third:{title:val('ltTitle'),subtitle:val('ltSub')}})">Show</button>
+          <button onclick="ctl('graphics',{lower_third:null})">Hide</button>
+        </div>
+        <h4>Break slate <span class="small muted">(unfilled break time)</span></h4>
+        <div class="row wrap">
+          <input id="bsTitle" placeholder="We'll be right back" size="16">
+          <input id="bsSub" placeholder="Subtitle" size="10">
+          <select id="bsMedia"><option value="">Text slate</option></select>
+          <button onclick="setBreakSlate()">Apply</button>
+        </div>
+        <div id="bsNow" class="small muted"></div>
+        <h4>Rescue content</h4>
+        <div id="rescueNow" class="small"></div>
       </div>
-      <div class="row wrap">
-        <input id="ltTitle" placeholder="Lower third title" size="18">
-        <input id="ltSub" placeholder="Subtitle" size="14">
-        <button onclick="ctl('graphics',{lower_third:{title:val('ltTitle'),subtitle:val('ltSub')}})">Show</button>
-        <button onclick="ctl('graphics',{lower_third:null})">Hide</button>
+      <div class="card">
+        <h3>Secondary events (live)</h3>
+        <div id="secLive" class="small"></div>
+        <h4>Automation regions</h4>
+        <div id="regions"></div>
       </div>
-      <h4>Secondary events (live)</h4>
-      <div id="secLive" class="small"></div>
-      <h4>Automation regions</h4>
-      <div id="regions"></div>
     </div>
   </div>
 </section>
 
 <!-- SCHEDULE -->
 <section id="schedule" class="tab">
-  <div class="card">
-    <div class="row between wrap">
-      <div class="row"><h3>Daily playlist</h3> <select id="daySel"></select></div>
-      <div class="row wrap">
-        <span class="muted small">Insert after selected row:</span>
-        <select id="insMedia"></select>
-        <button onclick="insertMedia()">Insert clip</button>
-        <button onclick="insertBreak()">Insert ad break</button>
-        <button onclick="insertLive()">Insert live 2 min</button>
-        <button onclick="regen()" title="Refill everything after the on-air item from the template">Refill from template</button>
-      </div>
+  <div class="builder">
+    <div class="card libpanel">
+      <h3>Library <span class="small muted">drag onto the playlist</span></h3>
+      <div class="row"><input id="libFilter" placeholder="Filter" size="10" oninput="renderLibPanel()">
+        <select id="libKind" onchange="renderLibPanel()"><option value="">All</option><option>program</option><option>ad</option><option>filler</option><option>slate</option></select></div>
+      <div class="dragitem special" draggable="true" data-drag='{"type":"break"}'>Ad break <span class="muted small">(2 ads, SCTE-35)</span></div>
+      <div class="dragitem special" draggable="true" data-drag='{"type":"live"}'>Live window 2 min <span class="muted small">(live1)</span></div>
+      <div id="libList"></div>
     </div>
-    <div class="muted small" id="dayInfo"></div>
-    <div class="tablewrap"><table id="grid"><thead><tr><th>Start</th><th>Title</th><th>Type</th><th>Dur</th><th>Signals</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="card" style="flex:1;min-width:0">
+      <div class="row between wrap">
+        <div class="row"><h3>Daily playlist</h3> <select id="daySel"></select></div>
+        <div class="row wrap">
+          <span class="muted small">Insert after selected row:</span>
+          <select id="insMedia"></select>
+          <button onclick="insertMedia()">Insert clip</button>
+          <button onclick="insertBreak()">Insert ad break</button>
+          <button onclick="insertLive()">Insert live 2 min</button>
+          <button onclick="regen()" title="Refill everything after the on-air item from the template">Refill from template</button>
+          <button onclick="toggleCopy()">Copy day to...</button>
+        </div>
+      </div>
+      <div id="copyPanel" class="copypanel hidden"></div>
+      <div class="muted small" id="dayInfo"></div>
+      <div class="tablewrap"><table id="grid"><thead><tr><th></th><th>Start</th><th>Title</th><th>Type</th><th>Dur</th><th>Signals</th><th></th></tr></thead><tbody></tbody></table></div>
+    </div>
   </div>
 </section>
 
-<!-- MEDIA -->
+<!-- LIBRARY -->
 <section id="media" class="tab">
-  <div class="card">
-    <h3>Media library</h3>
-    <form id="upForm" class="row wrap">
-      <input type="file" name="file" required>
-      <input name="title" placeholder="Title">
-      <select name="kind"><option>program</option><option>ad</option><option>filler</option><option>slate</option></select>
-      <button type="submit">Upload and ingest</button>
-      <span id="upMsg" class="muted small"></span>
-    </form>
-    <div class="tablewrap"><table id="mediaTbl"><thead><tr><th>Title</th><th>Kind</th><th>Duration</th><th>Status</th><th>QC / notes</th><th>Id</th><th></th></tr></thead><tbody></tbody></table></div>
+  <div class="builder">
+    <div class="card" style="flex:1;min-width:0">
+      <h3>Media library</h3>
+      <form id="upForm" class="row wrap">
+        <input type="file" name="file" required>
+        <input name="title" placeholder="Title">
+        <select name="kind"><option>program</option><option>ad</option><option>filler</option><option>slate</option></select>
+        <button type="submit">Upload and ingest</button>
+        <span id="upMsg" class="muted small"></span>
+      </form>
+      <div class="tablewrap"><table id="mediaTbl"><thead><tr><th></th><th>Title</th><th>Kind</th><th>Duration</th><th>Video</th><th>Audio</th><th>CC</th><th>Side files</th><th>Rescue</th><th>Status</th></tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="card detail" id="mdPanel"><span class="muted">Select an item to see its details.</span></div>
   </div>
 </section>
 
@@ -180,6 +229,7 @@
   </div>
 </section>
 </main>
+<div id="toast" class="toast hidden"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

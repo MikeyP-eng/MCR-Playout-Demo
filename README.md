@@ -58,16 +58,21 @@ Later starts take seconds. When it prints **On air**, open
 
 | Step | Where | What happens |
 |---|---|---|
-| Channel on air | On air tab | Preview player plays the channel; on-air item, progress and next item update live. |
-| Daily grid | Schedule tab | Today's 24 h playlist (template-filled). Items on air or within 30 s are locked. Insert a clip, an ad break or a live window; move or delete future items. Ad breaks move as one block. |
-| Media ingest | Media tab | Upload any video: it is normalised to the house format (720p25 H.264/AAC 48 kHz) and QC'd (black and silence detection). Then schedule it. |
-| Take live | On air tab | "Take live" switches to the SRT studio feed (`live1`); "Return to schedule" joins the schedule in progress. Scheduled live windows switch automatically. |
-| Graphics | On air tab | Logo, clock and lower third on and off (rendered progressive; see the field-order test). |
-| Ad breaks + SCTE-35 | On air tab / Status | "Ad break now" (or any scheduled break) emits SCTE-35 splice_insert into both mezzanine paths; TSDuck on each path shows the event. |
-| Break slate | On air tab, "Break slate" | Any break time not filled by an ad (scheduled or "Ad break now") plays the break slate on the program and mezzanine path: a text slate ("We'll be right back" by default) or a looping house clip uploaded with kind `slate` (or a filler). The setting survives engine restarts. |
-| Frame-exact ads | Media tab, Schedule tab | Uploads are conformed to an exact frame count at the house rate, with audio trimmed or padded to match, so an ad's on-air slot equals its source length. Ads in a break play back to back; the break as a whole starts and ends on the 2 s grid, and any remainder is break slate. Existing schedules are re-laid on start: today keeps each break's length (no on-air jumps), later days get tight breaks. |
-| Secondary events | Secondary events tab, On air tab | Events tied to a primary asset (clip or live window): SCTE-35 breaks (splice_insert or time_signal), logo on/off, lower third, countdown, full-screen card. Start and stop are each a reference point (asset start/end, marker, another event) plus a signed offset in frames, timecode or seconds. Calculated times preview as you type; the timeline shows markers, events and cue points; every airing runs them on the exact frame with lifecycle, late-event policy and priority. See [docs/secondary-events.md](docs/secondary-events.md). |
-| Server-side ad insertion | On air tab, player menu | "Viewer HLS with ad insertion" replaces the linear house ads with targeted ads during breaks (MediaTailor stand-in). "HLS + SCTE-35 cues" shows the cue-tagged origin. |
+| Channel on air | Playout tab | Program preview over WebRTC (well under a second behind air; HLS in the menu), on-air item with countdown, rest of today with NOW and NEXT highlighted. |
+| Take Next / Hold | Playout tab | **Take Next** ends the on-air item at the next 2 s boundary and starts the next one; **Hold** keeps the on-air item (a finished clip freezes on its last frame) until Take Next. The rest of the day moves up or back by the same amount, so EPG and as-run stay true. Not available inside an ad break. |
+| Rescue content | Playout tab, Library tab | Flag clips as rescue on the Library page (the station ident by default). Rescue airs automatically on a playlist hole, missing media, a stalled decoder or a lost live feed, and on demand with **Rescue now**. As-run logs each rescue with its reason; the Status tab alarms on automatic rescue. |
+| Readiness | Playout tab | Next 3 hours checked every 5 s: media ingested and on disk, clip fits its slot, captions, secondary-event errors, live source online (MediaMTX); plus engine, rescue content and cache horizon. |
+| Coming up | Playout tab | Poster and a playable preview of the next asset, with its video type, audio tracks and captions. |
+| Daily grid | Schedule tab | Today's 24 h playlist (template-filled). Items on air or within 30 s are locked. Drag clips, an ad break or a live window from the library panel onto the playlist, drag rows to reorder (ad breaks move as one block), or use the insert, move and delete buttons. **Copy day to...** copies a day onto future days (today: only after the on-air item). |
+| Media ingest | Library tab | Upload any video: it is normalised to the house format (720p25 H.264/AAC 48 kHz, every audio track kept) and QC'd (black and silence detection). Then schedule it. |
+| Library details | Library tab | Click an item: poster, house and source video type, audio tracks (language and label editable), closed captions (embedded flag, SCC sidecars validated on upload), side files (attach, download, remove), rescue flag, QC notes. |
+| Take live | Playout tab | "Take live" switches to the SRT studio feed (`live1`); "Return to schedule" joins the schedule in progress. Scheduled live windows switch automatically. |
+| Graphics | Playout tab | Logo, clock and lower third on and off (rendered progressive; see the field-order test). |
+| Ad breaks + SCTE-35 | Playout tab / Status | "Ad break now" (or any scheduled break) emits SCTE-35 splice_insert into both mezzanine paths; TSDuck on each path shows the event. |
+| Break slate | Playout tab, "Break slate" | Any break time not filled by an ad (scheduled or "Ad break now") plays the break slate on the program and mezzanine path: a text slate ("We'll be right back" by default) or a looping house clip uploaded with kind `slate` (or a filler). The setting survives engine restarts. |
+| Frame-exact ads | Library tab, Schedule tab | Uploads are conformed to an exact frame count at the house rate, with audio trimmed or padded to match, so an ad's on-air slot equals its source length. Ads in a break play back to back; the break as a whole starts and ends on the 2 s grid, and any remainder is break slate. Existing schedules are re-laid on start: today keeps each break's length (no on-air jumps), later days get tight breaks. |
+| Secondary events | Secondary events tab, Playout tab | Events tied to a primary asset (clip or live window): SCTE-35 breaks (splice_insert or time_signal), logo on/off, lower third, countdown, full-screen card. Start and stop are each a reference point (asset start/end, marker, another event) plus a signed offset in frames, timecode or seconds. Calculated times preview as you type; the timeline shows markers, events and cue points; every airing runs them on the exact frame with lifecycle, late-event policy and priority. See [docs/secondary-events.md](docs/secondary-events.md). |
+| Server-side ad insertion | Playout tab, player menu | "Viewer HLS with ad insertion" replaces the linear house ads with targeted ads during breaks (MediaTailor stand-in). "HLS + SCTE-35 cues" shows the cue-tagged origin. |
 | Dual-region automation | `./scripts/failover-demo.sh` | Stop region A: B takes over in about 10 s. Stop B too: the player keeps airing from its local cache (covers more than 24 h). Restart: the region with the newest data leads. |
 | EPG | EPG tab, `/epg.xml` | XMLTV generated from the schedule. |
 | As-run | As-run tab, CSV | Every start, end, splice and gap with planned time and deviation. |
@@ -86,6 +91,7 @@ Stream > Custom, server `srt://<chromebook-ip>:8890?streamid=publish:live1`
 ```sh
 ./scripts/check.sh                                              # end-to-end smoke check
 docker compose run --rm engine python3 -m tests.field_order_test # interlace field-order test
+docker compose exec automation-a python3 -m tests.test_gui_poc  # GUI POC: library, rescue, Take Next, Hold, copy day (edits playlists)
 ./scripts/failover-demo.sh                                      # dual-region failover and cache
 python3 scripts/soak.py 24                                      # 24 h unattended run, writes a CSV
 ```
@@ -102,6 +108,12 @@ control that must FAIL.
 Copy `.env.example` to `.env` (start.sh does this). Useful: `X264_PRESET=ultrafast`
 on slow machines, `VIDEO_SCAN=interlaced` to run the channel interlaced, `TZ` for the
 schedule's day boundaries.
+
+**WebRTC program preview from another computer:** the preview's media goes over port
+8189 (UDP, TCP fallback). Opening the GUI on the same machine needs nothing. From
+another computer, set `WEBRTC_HOST` in `.env` to this machine's LAN IP and restart
+(`docker compose up -d`); on a Chromebook also forward port 8189 (UDP and TCP). If
+WebRTC can't connect, the Program player falls back to HLS by itself after 8 s.
 
 The stack uses well under one CPU core on a modern x86 machine (measured: about 0.8
 core, 1 GB RAM). Images are multi-arch (amd64 and arm64); it has been tested on
