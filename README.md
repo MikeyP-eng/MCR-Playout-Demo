@@ -22,6 +22,9 @@ Then double-click **Start-Demo.bat**. It starts Docker Desktop if needed, builds
 starts everything (first run 5 to 15 minutes), waits for the channel to come on air
 and opens http://localhost:8080. **Check-Demo.bat** prints PASS/FAIL for each part of
 the chain, **Stop-Demo.bat** stops it, **Reset-Demo.bat** wipes the schedule and media.
+**Share-Demo.bat** gives the running demo a free, password-protected public link
+(Cloudflare quick tunnel behind an nginx password gate; `docker compose --profile share`),
+and **Stop-Sharing.bat** turns it off.
 [README-WINDOWS.txt](README-WINDOWS.txt) is the step-by-step guide with troubleshooting.
 
 ## Run it on the Chromebook

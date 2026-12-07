@@ -49,6 +49,16 @@ OTHER BUTTONS
    and starts again by itself when Docker Desktop starts. Run Stop-Demo when
    you are done to free the CPU.
 
+SHARE IT WITH SOMEONE ELSE (optional)
+   Share-Demo.bat   gives the running demo a free public https link
+                    (Cloudflare quick tunnel, no account needed), protected
+                    by user "demo" and a password. It prints the link and
+                    password, copies them to the clipboard and saves them
+                    in share-link.txt. Works while this PC is on; the link
+                    changes when the PC or Docker restarts (run Share-Demo
+                    again). Over the link the program preview uses HLS.
+   Stop-Sharing.bat turns the public link off; the demo keeps running.
+
 WHAT TO TRY
    Playout tab      program preview, Take Next / Hold, Rescue now, take live
                     (a simulated studio feed is built in), graphics, Ad break now

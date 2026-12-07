@@ -157,6 +157,30 @@ services:
       - ads:/ads:ro
     depends_on: [automation-a, automation-b, stitcher, engine, monitor]
 
+  # --- Share-Demo: password-protected public link (off unless started with --profile share) ---
+  share-gate:
+    image: nginx:1.27-alpine
+    profiles: [share]
+    restart: unless-stopped
+    environment:
+      SHARE_USER: ${SHARE_USER:-demo}
+      SHARE_PASSWORD: ${SHARE_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - '[ -n "$$SHARE_PASSWORD" ] || { echo "SHARE_PASSWORD is empty: run Share-Demo"; exit 1; }; printf "%s:{PLAIN}%s\n" "$$SHARE_USER" "$$SHARE_PASSWORD" > /tmp/htpasswd && exec nginx -g "daemon off;"'
+    volumes: [./nginx/share-gate.conf:/etc/nginx/nginx.conf:ro]
+    depends_on: [nginx]
+
+  share-tunnel:
+    # Cloudflare quick tunnel: free, no account; prints a https://<random>.trycloudflare.com
+    # address in its log. The address changes each time the tunnel restarts.
+    image: cloudflare/cloudflared:latest
+    profiles: [share]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--url", "http://share-gate:80"]
+    depends_on: [share-gate]
+
 volumes:
   media: {}
   cache: {}
