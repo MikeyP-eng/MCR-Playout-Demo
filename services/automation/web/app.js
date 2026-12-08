@@ -319,11 +319,11 @@ function renderLibPanel() {
 }
 // every playlist change: show the answer, select and scroll to what was added, keep the pickers as they are
 const dayPost = (op, body) => post(`/api/days/${$('#daySel').value}/${op}`, body)
-  .then((r) => { afterEdit(r); return r; }).catch((e) => { alert(e.message.replace(/^\d+ /, '').replace(/^\{"detail":"(.*)"\}$/, '$1')); });
+  .then(async (r) => { await afterEdit(r); return r; }).catch((e) => { alert(e.message.replace(/^\d+ /, '').replace(/^\{"detail":"(.*)"\}$/, '$1')); });
 function afterEdit(r) {
   if (r && r.skipped && r.skipped.length) toast(`${r.skipped.length} row(s) were on air or locked and were left alone`);
   if (r && r.late && r.late.length) alert('Cannot fix by filling (would start late):\n' + r.late.map((x) => `${x.title}: late by ${fmtD(x.late_by)}`).join('\n'));
-  refreshSchedule(r && r.inserted);
+  return refreshSchedule(r && r.inserted);
 }
 const mv = (id, dir) => dayPost('move', { id, dir });
 const del = (id) => { const it = dayData.items.find((i) => i.id === id);
@@ -339,12 +339,12 @@ const tickedIds = () => dayData.items.filter((i) => ticked.has(i.id)).map((i) =>
 function copySel() { const ids = tickedIds(); if (!ids.length) return toast('Tick the rows to copy first');
   clip = { day: $('#daySel').value, ids }; updateSelInfo(); toast(`Copied ${ids.length} row(s). Select a row (on any day) and press Paste.`); }
 function pasteSel() { if (!clip) return toast('Copy some rows first');
-  dayPost('paste', { ids: clip.ids, from_day: clip.day, after_id: selectedId, times: Number(val('pasteTimes')) || 1 }); }
+  return dayPost('paste', { ids: clip.ids, from_day: clip.day, after_id: selectedId, times: Number(val('pasteTimes')) || 1 }); }
 function delSel() { const ids = tickedIds(); if (!ids.length) return toast('Tick the rows to delete first');
   if (confirm(`Delete ${ids.length} ticked row(s)? A ticked SCTE-35 cue-out row deletes its whole break. (Undo can put them back)`))
-    dayPost('delete_many', { ids }).then(() => { ticked.clear(); }); }
+    return dayPost('delete_many', { ids }).then((r) => { ticked.clear(); return r; }); }
 function repeatSel() { const ids = tickedIds(); if (!ids.length) return toast('Tick the block to repeat first');
-  dayPost('repeat', { ids, until: val('untilT'), fill: $('#repeatFill').checked }).then((r) => r && toast(`Repeated ${r.repeated} time(s)${r.gap ? `; ${fmtD(r.gap)} left before ${val('untilT')}` : ''}`)); }
+  return dayPost('repeat', { ids, until: val('untilT'), fill: $('#repeatFill').checked }).then((r) => r && toast(`Repeated ${r.repeated} time(s)${r.gap ? `; ${fmtD(r.gap)} left before ${val('untilT')}` : ''}`)); }
 const fillTo = () => dayPost('fill', { after_id: selectedId, until: val('untilT') });
 const fixHard = () => dayPost('fix_hard_starts').then((r) => r && toast(`${r.fixed.length} row(s) now start on their hard start`));
 // ---- one airing: edit panel
@@ -389,13 +389,13 @@ function podEdAdd() { const id = val('ipPodAd'); const m = media.find((x) => x.i
   $('#ipPod').insertAdjacentHTML('beforeend', `<div class="row small" data-ad="${id}">${esc(m.title)} <span class="muted">${fmtD(m.duration)}</span><button onclick="podMove(this,-1)">&uarr;</button><button onclick="podMove(this,1)">&darr;</button><button onclick="this.parentNode.remove()">&times;</button></div>`); }
 function savePod() { const ads = [...document.querySelectorAll('#ipPod [data-ad]')].map((x) => x.dataset.ad);
   if (!ads.length) return alert('A break needs at least one ad; delete the break instead');
-  dayPost('break', { id: selectedId, ad_ids: ads }).then((r) => r && toast('Pod saved; the break was re-laid')); }
+  return dayPost('break', { id: selectedId, ad_ids: ads }).then((r) => r && toast('Pod saved; the break was re-laid')); }
 function saveItem() {
   const it = dayData.items.find((i) => i.id === selectedId); if (!it) return;
   const body = { id: it.id, title: val('ipTitle'), epg_title: val('ipEpg'), hard_start: val('ipHard') || null,
     event_skip: [...document.querySelectorAll('#itemPanel [data-ev]')].filter((x) => !x.checked).map((x) => x.dataset.ev) };
   if (it.kind === 'live') { body.live_path = val('ipPath'); body.seconds = val('ipLen'); }
-  dayPost('update_item', body).then((r) => r && toast('Saved'));
+  return dayPost('update_item', body).then((r) => r && toast('Saved'));
 }
 const epgForTicked = () => dayPost('set_many', { ids: tickedIds(), epg_title: val('ipEpg') });
 function eventsFor(assetId) {
@@ -585,7 +585,7 @@ async function refreshEvents() {
   evView = await api('/api/events?asset_id=' + encodeURIComponent(sel.value));
   const v = evView, F = v.fps;
   $('#evHead').textContent = v.asset_id.startsWith('item:') ? `${v.title}: these events run on this one airing only, on top of the clip's or live programme's own events.`
-    : v.live ? `Live primary: no media end. On air, "asset end" = end of each scheduled live window; this preview is ${v.calc_note}.`
+    : v.live ? `Live primary: no media end. On air, "asset end" = end of each scheduled live window; ${v.calc_note}.`
     : `Duration ${v.duration_tc} (${v.frames} frames at ${F} fps). Times below are on the asset's own timeline; the schedule maps them to every airing of this asset.`;
   if (!$('#evType').options.length) {
     $('#evType').innerHTML = Object.keys(v.types).map((t) => `<option>${t}</option>`).join('');
