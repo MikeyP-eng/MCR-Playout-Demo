@@ -135,7 +135,10 @@ check("Refill from template ends exactly at midnight", abs(tmpl["end_delta"]) < 
 v = post(P + "/undo")
 check("Undo after refill restores the built day", any(i["id"] == hid for i in v["items"]))
 
-# 5/6. per-airing and live programme events
+# 5/6. per-airing and live programme events (clear what an earlier run left behind)
+for e in get("/api/events", params={"asset_id": "livetitle:Evening News"})["events"]:
+    if e["name"] == "News bug":
+        c.delete(f"/api/events/{e['id']}")
 ev_lp = post("/api/events", {"asset_id": "livetitle:Evening News", "name": "News bug", "type": "logo",
                              "start_ref": {"type": "asset_start"}, "start_offset": "0s", "stop_ref": {"type": "asset_end"}, "stop_offset": "0s"})
 ev_it = post("/api/events", {"asset_id": f"item:{live['id']}", "name": "Election lower third", "type": "lower_third",
@@ -156,9 +159,9 @@ check("Playlist: the airing-only event runs; the skipped one does not",
 assets = get("/api/event_assets")["assets"]
 check("Event assets include live inputs and live programme titles",
       any(a["id"] == "live:live2" for a in assets) and any(a["id"] == "livetitle:Evening News" for a in assets))
-for e in (ev_lp, ev_it):
-    if e.get("id"):
-        c.delete(f"/api/events/{e['id']}")
+for e in [x for v_ in (ev_lp, ev_it) for x in v_.get("events", [])
+          if x["name"] in ("News bug", "Election lower third")]:
+    c.delete(f"/api/events/{e['id']}")  # POST /api/events answers with the asset's event list
 
 # 12. overlap message names the winner
 from services.automation import events as E  # noqa: E402
