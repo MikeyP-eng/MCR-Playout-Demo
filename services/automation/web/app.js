@@ -28,6 +28,16 @@ async function ctl(cmd, body) {
   catch (e) { toast('Failed: ' + e.message); }
 }
 
+async function takeLive() {
+  const path = val('livePath');
+  try { const r = await post('/api/control/take_live', { path }); toast('take_live: ' + JSON.stringify(r)); refreshOnAir(); return; }
+  catch (e) {
+    if (!(e.message.startsWith('409') && e.message.includes('offline'))) { toast('Failed: ' + e.message); return; }
+    if (!confirm(`Live source ${path} is offline: there is no signal on it now. Taking it will put black on air.\n\nTake it anyway?`)) return;
+  }
+  ctl('take_live', { path, force: true });
+}
+
 // ---------------- player: WebRTC program preview (WHEP via MediaMTX) or HLS
 let hls, pc, rtcWatch;
 function stopPlayer() {
@@ -112,8 +122,8 @@ async function refreshOnAir() {
     $('#gLogo').checked = s.graphics.logo; $('#gClock').checked = s.graphics.clock;
     const reg = Object.entries(s.regions || {}).map(([k, r]) =>
       `<div class="row"><span class="pill ${r.ok ? (r.role === 'leader' ? 'green' : 'blue') : 'red'}">Region ${k}</span>
-       ${r.ok ? r.role + ', epoch ' + r.epoch : 'unreachable'}
-       ${r.ok && r.role !== 'leader' ? `<button onclick="promote('${k}')">Make leader</button>` : ''}</div>`).join('');
+       ${r.ok ? r.role + ', epoch ' + r.epoch : 'unreachable'}${r.isolated ? ' <span class="pill amber">edits paused: peer not reached</span>' : ''}
+       ${r.ok && (r.role !== 'leader' || r.isolated) ? `<button onclick="promote('${k}')">Make leader</button>` : ''}</div>`).join('');
     const src = s.playlist_source === 'cache'
       ? `<div class="alarm">No automation leader reachable: the player is airing from its local cache (covers until ${new Date(s.cached_until * 1000).toLocaleString()})</div>`
       : `<div class="small muted">Player pulls playlists from ${esc(s.playlist_source)}; local cache covers until ${new Date(s.cached_until * 1000).toLocaleString()}</div>`;
@@ -381,7 +391,7 @@ async function renderItemPanel(force) {
       <span class="pill t-${e.type}">${e.type}</span><span class="muted">${grp[e.group] || grp.clip}${e.start != null ? ', ' + fmtT(e.start) + ' to ' + fmtT(e.stop) : ''}${e.enabled === false ? ', disabled' : ''}</span></div>`).join('')
       + (dis ? '' : '<div class="small muted">Untick to skip an event on this airing only, then Save.</div>') : '<div class="small muted">None</div>'}
     <div class="row"><button onclick="eventsFor('item:${it.id}')">Add event for this airing</button>
-      ${it.kind === 'live' ? `<button onclick="eventsFor('livetitle:${esc(it.title).replace(/'/g, '&#39;')}')">Events for every "${esc(it.title)}"</button>` : it.media_id ? `<button onclick="eventsFor('${it.media_id}')">Events for this clip</button>` : ''}</div>`;
+      ${it.kind === 'live' ? `<button data-asset="livetitle:${esc(it.title)}" onclick="eventsFor(this.dataset.asset)">Events for every "${esc(it.title)}"</button>` : it.media_id ? `<button data-asset="${esc(it.media_id)}" onclick="eventsFor(this.dataset.asset)">Events for this clip</button>` : ''}</div>`;
 }
 function podMove(btn, d) { const r = btn.parentNode, s = d < 0 ? r.previousElementSibling : r.nextElementSibling; if (!s) return;
   d < 0 ? r.parentNode.insertBefore(r, s) : r.parentNode.insertBefore(s, r); }
@@ -454,6 +464,8 @@ async function showMedia(id, quiet) {
     <div class="row wrap"><input id="mdTitle" value="${esc(m.title)}" size="26"><select id="mdKind">${['program', 'ad', 'filler', 'slate'].map((k) => `<option ${k === m.kind ? 'selected' : ''}>${k}</option>`).join('')}</select></div>
     <div class="row"><label><input type="checkbox" id="mdRescue" ${mt.rescue ? 'checked' : ''} ${m.status === 'ready' ? '' : 'disabled'}> Rescue content</label>
       <span class="small muted">airs on a playlist hole, a playout fault, or Rescue now</span></div>
+    <div class="row"><label title="Off: automatic fill and the day template leave this clip out (test clips, one-off items)"><input type="checkbox" id="mdAutoFill" ${mt.no_fill ? '' : 'checked'}> Use in automatic fill</label>
+      <span class="small muted">fill to time, template days and regenerate</span></div>
     <h4>Video</h4>${kv([['House format', fmtVideo(vd)], ['Codec', [vd.codec, vd.profile].filter(Boolean).join(' ')], ['Scan', vd.scan], ['Aspect', vd.aspect], ['Pixel format', vd.pix_fmt],
       ['Duration', `${fmtD(m.duration)} (${Math.round(m.duration * (vd.fps || 25))} frames)`], ['File size', mt.size ? (mt.size / 1e6).toFixed(1) + ' MB' : ''], ['Source', sv.codec ? `${fmtVideo(sv)} (${esc(src.container || '')})` : '']])}
     <h4>Audio tracks</h4>
@@ -480,7 +492,7 @@ async function showMedia(id, quiet) {
 async function saveMedia(id) {
   const tracks = {};
   document.querySelectorAll('#mdPanel [data-at]').forEach((el) => { (tracks[el.dataset.at] ||= { index: Number(el.dataset.at) })[el.dataset.f] = el.value; });
-  try { await api('/api/media/' + id, { method: 'PUT', body: JSON.stringify({ title: val('mdTitle'), kind: val('mdKind'), rescue: $('#mdRescue').checked, audio_tracks: Object.values(tracks) }) });
+  try { await api('/api/media/' + id, { method: 'PUT', body: JSON.stringify({ title: val('mdTitle'), kind: val('mdKind'), rescue: $('#mdRescue').checked, auto_fill: $('#mdAutoFill').checked, audio_tracks: Object.values(tracks) }) });
     toast('Saved'); document.activeElement.blur(); refreshMedia(); } catch (e) { alert(e.message); }
 }
 async function delSide(id, name) { if (confirm('Remove ' + name + '?')) { await api(`/api/media/${id}/sidefile/${encodeURIComponent(name)}`, { method: 'DELETE' }); refreshMedia(); } }
@@ -518,7 +530,9 @@ async function refreshStatus() {
   try { s = await api('/monitor/status'); } catch (e) { $('#alarms').innerHTML = '<div class="alarm">Monitor unreachable</div>'; return; }
   const b = $('#alarmBadge'); b.textContent = s.alarms.length; b.classList.toggle('hidden', !s.alarms.length);
   if (current !== 'status') return;
-  $('#alarms').innerHTML = s.alarms.length ? s.alarms.map((a) => `<div class="alarm">${esc(a)}</div>`).join('') : '<div class="ok">All checks passing</div>';
+  $('#alarms').innerHTML = s.alarms.length ? s.alarms.map((a) => `<div class="alarm">${esc(a)}</div>`).join('') +
+    (s.alarms.some((a) => a.includes('continuity errors')) ? '<button onclick="ackAlarms()">Acknowledge continuity errors</button>' : '')
+    : '<div class="ok">All checks passing</div>';
   $('#mezz').innerHTML = Object.values(s.mezzanine).map((p) => {
     const ev = p.splices.filter((x) => x.event && x.event['#name'] === 'event');
     const pids = (p.analysis?.pids || []).map((x) => `0x${x.pid.toString(16).padStart(4, '0')} ${esc(x.description)}`).join('<br>');
@@ -537,6 +551,8 @@ async function refreshStatus() {
   const evs = Object.values(s.regions).flatMap((r) => r.events || []).sort((a, b) => b.ts - a.ts).slice(0, 8);
   $('#regionEvents').innerHTML = evs.map((e) => `<div class="small">${fmtT(e.ts)} ${esc(e.msg)}</div>`).join('') || 'none';
 }
+
+async function ackAlarms() { try { await post('/monitor/ack'); refreshStatus(); } catch (e) { toast('Failed: ' + e.message); } }
 
 async function refresh() {
   try {
@@ -580,8 +596,8 @@ async function refreshEvents() {
   const opt = (a) => `<option value="${esc(a.id)}" ${a.id === keep ? 'selected' : ''}>${esc(a.title)}${a.kind ? ` (${a.kind})` : ''}</option>`;
   const grp = (g, label) => { const xs = evAssets.filter((a) => a.group === g); return xs.length ? `<optgroup label="${label}">${xs.map(opt).join('')}</optgroup>` : ''; };
   let extra = '';
-  if (keep && keep.startsWith('item:')) extra = `<optgroup label="One airing"><option value="${esc(keep)}" selected>This airing only (${esc(keep.slice(5))})</option></optgroup>`;
-  sel.innerHTML = extra + grp('clip', 'Clips (every airing)') + grp('live', 'Live inputs (every window)') + grp('livetitle', 'Live programmes (every window with this title)');
+  if (keep && keep.startsWith('item:') && !evAssets.some((a) => a.id === keep)) extra = `<optgroup label="One airing"><option value="${esc(keep)}" selected>This airing only (${esc(keep.slice(5))})</option></optgroup>`;
+  sel.innerHTML = extra + grp('clip', 'Clips (every airing)') + grp('live', 'Live inputs (every window)') + grp('livetitle', 'Live programmes (every window with this title)') + grp('orphan', 'Events left on deleted airings (never run)');
   evView = await api('/api/events?asset_id=' + encodeURIComponent(sel.value));
   const v = evView, F = v.fps;
   $('#evHead').textContent = v.asset_id.startsWith('item:') ? `${v.title}: these events run on this one airing only, on top of the clip's or live programme's own events.`
@@ -686,7 +702,13 @@ function editEvent(id) {
   $('#evFormTitle').textContent = 'Edit: ' + (e.name || e.id); previewEvent();
 }
 async function toggleEvent(id, en) { await post(`/api/events/${id}/enable`, { enabled: en }); refreshEvents(); }
-async function delEvent(id) { if (confirm('Delete this event?')) { await api('/api/events/' + id, { method: 'DELETE' }); refreshEvents(); } }
+async function delEvent(id) {
+  // name the events timed from this one: they lose their reference and stop running
+  const all = (evView || {}).events || [], me = all.find((e) => e.id === id) || {};
+  const deps = all.filter((e) => e.id !== id && [e.start_ref, e.stop_ref].some((r) => r && r.event_id === id)).map((e) => e.name || 'unnamed');
+  const msg = `Delete the event "${me.name || 'unnamed'}"?` + (deps.length ? '\n\nThese events are timed from it and will become invalid (they will not run until you pick another reference):\n- ' + deps.join('\n- ') : '');
+  if (confirm(msg)) { await api('/api/events/' + id, { method: 'DELETE' }); refreshEvents(); }
+}
 async function putMarkers(list) { await api('/api/markers/' + encodeURIComponent(val('evAsset')), { method: 'PUT', body: JSON.stringify({ markers: list }) }); refreshEvents(); }
 async function addMarker() {
   try { await putMarkers(evView.markers.map(({ id, name, tc }) => ({ id, name, tc })).concat([{ name: val('mkName') || 'marker', tc: val('mkTc') }]));

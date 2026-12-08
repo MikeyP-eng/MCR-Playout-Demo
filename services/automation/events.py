@@ -136,17 +136,17 @@ def resolve(events, asset_frames, markers, fps):
         elif rtype == "marker":
             mk = markers.get(ref.get("marker_id"))
             if mk is None:
-                raise _Invalid(f"{which}: marker {ref.get('marker_id')!r} does not exist on this asset")
+                raise _Invalid(f"{which}: its marker was deleted from this asset; pick another reference")
             base = mk
         else:
             other = ref.get("event_id")
             if other == ev["id"]:
                 raise _Invalid(f"{which}: an event cannot reference itself")
             if other not in by_id:
-                raise _Invalid(f"{which}: referenced event {other!r} does not exist on this asset")
+                raise _Invalid(f"{which}: the event it is timed from was deleted; pick another reference")
             r = calc(by_id[other])
             if r["start"] is None:
-                raise _Invalid(f"{which}: referenced event {other!r} is invalid")
+                raise _Invalid(f"{which}: the event it is timed from ({by_id[other].get('name') or 'unnamed'}) is invalid")
             base = r["start"] if rtype == "event_start" else r["stop"]
         return base + off
 

@@ -51,6 +51,8 @@ Write-Host 'Building and starting the demo. First run: about 5-15 minutes (downl
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 docker compose up -d --build
 $code = $LASTEXITCODE
+# rebuilt services get new addresses: restart the front door so it finds them at once
+if ($code -eq 0) { docker compose restart nginx | Out-Null }
 $ErrorActionPreference = $old
 if ($code -ne 0) {
     Fail ("Docker could not start the demo (see the messages above).`n" +

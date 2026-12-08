@@ -114,6 +114,11 @@ async def forward_writes(request: Request, call_next):
                                 content=body, headers={"content-type": request.headers.get("content-type", "")})
         return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
     if request.method in ("POST", "PUT", "DELETE") and p.startswith("/api/") and not p.startswith("/api/replica/") \
+            and p != "/api/asrun" and repl.is_leader() and repl.isolated:
+        return JSONResponse({"detail": f"Region {REGION} started without reaching its peer region, so it may hold old data. "
+                             "Edits are paused until the peer is back, so nothing made here is lost. To edit anyway, "
+                             f"press Make leader for region {REGION} on the Playout tab."}, status_code=409)
+    if request.method in ("POST", "PUT", "DELETE") and p.startswith("/api/") and not p.startswith("/api/replica/") \
             and p != "/api/asrun" and not repl.is_leader():
         return JSONResponse({"error": f"region {REGION} is {repl.role}; no reachable leader"}, status_code=409)
     return await call_next(request)
@@ -306,12 +311,12 @@ def media_get(mid: str):
 
 @app.put("/api/media/{mid}")
 def media_update(mid: str, body: dict):
-    """body: {title?, kind?, rescue?, audio_tracks?: [{index, language?, label?}]}"""
+    """body: {title?, kind?, rescue?, auto_fill?, audio_tracks?: [{index, language?, label?}]}"""
     m = store.get_media(mid)
     if not m:
         raise HTTPException(404, "unknown media")
     before = {"title": m["title"], "kind": m["kind"], "rescue": m["meta"].get("rescue"),
-              "audio_tracks": m["meta"].get("audio_tracks")}
+              "auto_fill": not m["meta"].get("no_fill"), "audio_tracks": m["meta"].get("audio_tracks")}
     if body.get("title"):
         m["title"] = str(body["title"])[:200]
     if body.get("kind"):
@@ -322,6 +327,8 @@ def media_update(mid: str, body: dict):
         if body["rescue"] and m["status"] != "ready":
             raise HTTPException(409, "only ready media can be rescue content")
         m["meta"]["rescue"] = bool(body["rescue"])
+    if "auto_fill" in body:  # off: automatic fill and the day template leave this clip out
+        m["meta"]["no_fill"] = not body["auto_fill"]
     for t in body.get("audio_tracks") or []:
         for x in m["meta"].get("audio_tracks", []):
             if x["index"] == t.get("index"):
@@ -433,7 +440,7 @@ def day_view(day, inserted=None):
                          "text": f"Day ends {scheduler.fmt_clock(-end_delta)} before midnight; the gap airs rescue content"})
     v = {"day": day, "items": out, "day_start": d0, "day_length": length, "total": total,
          "end_delta": end_delta, "warnings": warnings, "tz": config.TZ,
-         "undo": store.undo_depth(day)}
+         "undo": store.undo_depth(day) if repl.is_leader() else getattr(store, "peer_undo", {}).get(day, 0)}
     if inserted is not None:
         v["inserted"] = inserted
     return v
@@ -527,8 +534,9 @@ def _live_seconds(lv):
     s = lv.get("seconds", lv.get("length", 120))
     try:
         secs = scheduler.parse_clock(s) if isinstance(s, str) and ":" in s else float(s)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"live window length {s!r} is not a length: give seconds (90) or "
+                                 "HH:MM[:SS] (00:30:00)") from None
     if not secs or secs <= 0 or secs > 24 * 3600:
         raise HTTPException(400, "live window length must be between 1 s and 24 h")
     return secs
@@ -734,6 +742,9 @@ def day_update_item(day: str, body: dict):
                 raise HTTPException(400, str(e))
             if hs is None:
                 it.pop("hard_start", None)
+            elif it.get("break_id") and not it.get("break_duration"):
+                raise HTTPException(400, "a spot inside an ad break cannot have a hard start; "
+                                         "put it on the break's first row (its SCTE-35 cue-out)")
             else:
                 it["hard_start"] = hs
         if it.get("kind") == "live":
@@ -807,6 +818,8 @@ def day_fix_hard_starts(day: str):
         out = []
         for it in tail:
             hs = it.get("hard_start")
+            if hs is not None and it.get("break_id") and not it.get("break_duration"):
+                hs = None  # never fill inside an ad break (older data may hold such a pin)
             if hs is not None:
                 gap = round(d0 + hs - t, 6)
                 if gap > 0.001:
@@ -843,6 +856,11 @@ def event_assets():
     out += [{"id": sec.asset_key({"kind": "live", "live_path": p}) or f"live:{p}", "title": f"Every live window on {p}", "group": "live"}
             for p in sorted(paths)]
     out += [{"id": sec.live_title_key(t), "title": f"Live programme: {t}", "group": "livetitle"} for t in sorted(titles)]
+    # events left on airings that were deleted: listed so an operator can find and remove them
+    live_ids = {i["id"] for d in store.list_days() for i in store.get_day(d) or []}
+    gone = sorted({e["asset_id"] for e in store.list_events() if e["asset_id"].startswith("item:")
+                   and e["asset_id"][5:] not in live_ids})
+    out += [{"id": g, "title": f"Deleted airing {g[5:]}", "group": "orphan"} for g in gone]
     return {"assets": out}
 
 
@@ -1026,17 +1044,10 @@ def _asset_info(asset_id):
             return title, None, True, int(round(nxt["slot"] * F)),                 f"previewed against the next window: {scheduler.fmt_clock(nxt['slot'])} long"
         return title, None, True, 3600 * F, "no window scheduled; previewed against a nominal 1 h"
     if asset_id.startswith("item:"):
-        found = _find_item(asset_id[5:])
+        found = _find_item(asset_id[5:]) or _find_item_any_day(asset_id[5:])
         if not found:
-            for k in range(2, 7):  # also look further ahead
-                d = scheduler.today(k)
-                items = store.get_day(d) or []
-                n = next((n for n, i in enumerate(items) if i["id"] == asset_id[5:]), None)
-                if n is not None:
-                    found = (d, n, items, None)
-                    break
-        if not found:
-            raise HTTPException(404, "unknown playlist item")
+            # the airing was deleted: its events can still be opened, so they can be deleted too
+            return "Deleted airing (no longer in the schedule)", None, False, 3600 * F,                 "this airing is no longer scheduled; its events never run"
         it = found[2][found[1]]
         frames = scheduler.asset_frames_for(store, it)
         return f"This airing only: {it['title']} ({found[0]})", frames, it.get("kind") == "live", frames, None
@@ -1211,6 +1222,16 @@ def control_status():
         raise HTTPException(502, f"engine unreachable: {e}")
 
 
+def _find_item_any_day(item_id):
+    """(day, index, items, None) of a playlist item on any stored day."""
+    for d in store.list_days():
+        items = store.get_day(d) or []
+        n = next((n for n, i in enumerate(items) if i["id"] == item_id), None)
+        if n is not None:
+            return d, n, items, None
+    return None
+
+
 def _find_item(item_id):
     """(day, index, items, start) of a playlist item in yesterday/today/tomorrow."""
     for k in (0, -1, 1):
@@ -1253,7 +1274,7 @@ def control_take_next():
     at = start + it["slot"]
     store.put_day(day, items)
     store.add_audit("take_next", it["id"], {"before": {"slot": old}, "after": {"slot": it["slot"], "at": at, "title": it["title"]}})
-    r = adapter.take_next(at)
+    r = adapter.take_next(at, it["id"], it["slot"])
     return {"ok": True, "at": at, "slot_change": round(it["slot"] - old, 3), "engine": r}
 
 
@@ -1350,14 +1371,47 @@ def readiness(hours: float = 3):
         chan.append(("fail", "engine unreachable"))
     rl = rescue_list()
     chan.append(("ok", f"rescue content: {', '.join(r['title'] for r in rl)}") if rl else ("warn", "no rescue content flagged"))
+    chan += _day_length_checks()
     chan.append(("ok" if repl.is_leader() else "warn", f"automation region {REGION} is {repl.role}"))
     return {"time": now, "hours": hours, "channel": [{"level": a, "text": b} for a, b in chan], "items": out,
             "summary": {k: sum(1 for i in out if i["status"] == k) for k in ("ok", "warn", "fail")}}
 
 
+def _day_length_checks(ahead=7):
+    """Today and the next `ahead` days: does each end exactly at midnight? A clip re-ingested
+    with a new length, or a deleted one, can push a day past midnight without anyone
+    opening that day (round 2, finding 14)."""
+    over, short = [], []
+    for k in range(ahead + 1):
+        d = scheduler.today(k)
+        items = store.get_day(d)
+        if not items:
+            continue
+        delta = round(sum(i["slot"] for i in items) - scheduler.day_length(d), 3)
+        if delta > 0.001:
+            over.append(f"{d} by {scheduler.fmt_clock(delta)}")
+        elif delta < -0.001:
+            short.append(f"{d} by {scheduler.fmt_clock(-delta)}")
+    out = []
+    if over:
+        out.append(("fail", "runs past midnight (the end is cut off on air; open the day on the Playlist page): " + ", ".join(over)))
+    if short:
+        out.append(("warn", "ends before midnight (gap airs rescue content): " + ", ".join(short)))
+    if not out:
+        out.append(("ok", f"today and the next {ahead} days end exactly at midnight"))
+    return out
+
+
 @app.post("/api/control/take_live")
 def control_take_live(body: dict):
-    return adapter.take_live(body.get("path", "live1"))
+    """body: {path, force?}. Refuses (409) a live source MediaMTX shows offline unless
+    force is set: taking a dead input would put black on air."""
+    path = body.get("path", "live1")
+    src = _live_sources()
+    if src is not None and not body.get("force") and not src.get(path):
+        raise HTTPException(409, f"live source {path} is offline (no signal on the ingest server); "
+                                 "taking it now would put black on air")
+    return adapter.take_live(path)
 
 
 @app.post("/api/control/return")

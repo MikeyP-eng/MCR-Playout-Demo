@@ -38,6 +38,7 @@ class PathProbe:
         self.name = name
         self.bitrate = None
         self.cc_errors = 0
+        self.cc_times = collections.deque(maxlen=500)  # when each error was seen (alarm window)
         self.splices = collections.deque(maxlen=20)
         self.last_line = ""
         self.last_data = 0.0
@@ -102,16 +103,20 @@ class PathProbe:
             # the first packets after (re)connecting always look discontinuous; ignore them
             if self.connected_since and time.time() - self.connected_since > 8:
                 self.cc_errors += 1
+                self.cc_times.append(time.time())
         self.log.append(line[-200:])
 
     def state(self):
         now = time.time()
         return {"path": self.name, "receiving": now - self.last_data < 8, "bitrate": self.bitrate,
-                "cc_errors": self.cc_errors, "splices": list(self.splices)[-5:], "restarts": self.restarts,
+                "cc_errors": self.cc_errors,
+                "cc_recent": sum(1 for t in self.cc_times if t > max(now - CC_WINDOW, ACK["cc"])), "splices": list(self.splices)[-5:], "restarts": self.restarts,
                 "analysis": self.analysis, "log": list(self.log)[-5:]}
 
 
 probes = {p: PathProbe(p) for p in PATHS}
+CC_WINDOW = 600            # a continuity-error alarm covers the last 10 minutes
+ACK = {"cc": 0.0}          # errors seen before an operator acknowledge no longer alarm
 
 
 def hls_state():
@@ -143,6 +148,13 @@ def startup():
         threading.Thread(target=p.run, daemon=True).start()
 
 
+@app.post("/ack")
+def ack():
+    """Operator acknowledge: continuity errors seen so far stop alarming (totals are kept)."""
+    ACK["cc"] = time.time()
+    return {"ok": True, "acked_at": ACK["cc"]}
+
+
 @app.get("/status")
 def status():
     eng = get(f"{ENGINE}/status")
@@ -163,8 +175,9 @@ def status():
     for k, p in paths.items():
         if not p["receiving"]:
             alarms.append(f"Mezzanine path {k} not receiving")
-        if p["cc_errors"]:
-            alarms.append(f"Mezzanine path {k}: {p['cc_errors']} continuity errors")
+        if p["cc_recent"]:
+            alarms.append(f"Mezzanine path {k}: {p['cc_recent']} continuity errors in the last 10 min "
+                          f"({p['cc_errors']} since start)")
     for v, h in hls.items():
         if not h.get("ok"):
             alarms.append(f"HLS {v} stale")
