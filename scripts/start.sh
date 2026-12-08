@@ -9,6 +9,8 @@ fi
 [ -f .env ] || cp .env.example .env
 echo "Building and starting (first run: about 5-15 minutes for the image and demo media)..."
 docker compose up -d --build
+# rebuilt services get new addresses: restart the front door so it finds them at once
+docker compose restart nginx >/dev/null
 echo "Waiting for the channel to come on air..."
 for i in $(seq 1 120); do
   if curl -fs http://localhost:8080/hls/720p/index.m3u8 >/dev/null 2>&1; then

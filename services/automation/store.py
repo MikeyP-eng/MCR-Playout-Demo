@@ -118,6 +118,10 @@ class Store:
             self.db.commit()
             return json.loads(r["items"])
 
+    def undo_depths(self):
+        with self.lock:
+            return {r["day"]: r["c"] for r in self.db.execute("SELECT day, COUNT(*) c FROM day_undo GROUP BY day")}
+
     def undo_depth(self, day):
         with self.lock:
             return self.db.execute("SELECT COUNT(*) c FROM day_undo WHERE day=?", (day,)).fetchone()["c"]
@@ -203,10 +207,17 @@ class Store:
                 "sec_events": self.list_events(),
                 "markers": {r["asset_id"]: json.loads(r["data"]) for r in self.db.execute("SELECT * FROM markers")},
                 "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit WHERE ts > ?", (time.time() - 7 * 86400,))],
+                # Undo history stays in the leader (copying every version on every edit would be
+                # too heavy); followers only learn how deep it is, so the GUI shows the same count.
+                "undo_depths": self.undo_depths(),
             }
 
     def restore(self, snap):
+        # A follower's own undo history (from when it led) no longer matches the leader's
+        # data: applying it after a failover would undo the leader's edits. Drop it.
+        self.peer_undo = snap.get("undo_depths", {})
         with self.lock:
+            self.db.execute("DELETE FROM day_undo")
             self.db.execute("DELETE FROM media")
             self.db.execute("DELETE FROM days")
             for m in snap["media"]:

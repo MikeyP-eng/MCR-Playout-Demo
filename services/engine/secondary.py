@@ -37,8 +37,15 @@ class EventRunner:
     def load(self, occs, now):
         new = {o["occ_id"]: o for o in occs}
         for oid, st in list(self.state.items()):
-            if oid not in new and st["state"] not in TERMINAL:
-                # edited away, disabled or deleted: cancel (FR-025); a running event is ended cleanly
+            if oid not in new and st["state"] == "scheduled":
+                # edited away before it was prepared (often hours or days ahead): nothing was cued
+                # or loaded, so it is simply dropped; logging it would flood the as-run log
+                self.state.pop(oid, None)
+                self.occs.pop(oid, None)
+                self.live.discard(oid)
+            elif oid not in new and st["state"] not in TERMINAL:
+                # edited away, disabled or deleted once ready, cued or on air: cancel (FR-025);
+                # a running event is ended cleanly
                 self._finish(self.occs[oid], "cancelled", now, "removed from schedule")
         for oid, o in new.items():
             if oid not in self.state:

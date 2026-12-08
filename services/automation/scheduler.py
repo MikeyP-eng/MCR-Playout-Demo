@@ -155,7 +155,10 @@ def parse_clock(value):
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    parts = [float(p) for p in str(value).strip().split(":")]
+    try:
+        parts = [float(p) for p in str(value).strip().split(":")]
+    except ValueError:
+        raise ValueError(f"not a time: {value} (use HH:MM or HH:MM:SS)") from None
     if len(parts) == 2:
         parts.append(0.0)
     if len(parts) != 3 or not (0 <= parts[0] <= 24 and 0 <= parts[1] < 60 and 0 <= parts[2] < 60):
@@ -176,10 +179,17 @@ def trimmed_filler(media, seconds):
     return it
 
 
+def fill_pool(media):
+    """Clips automatic fill and the template may use: not those the operator took out of
+    automatic fill in the Library (test clips, one-off items)."""
+    return [m for m in media if not (m.get("meta") or {}).get("no_fill")]
+
+
 def fill_items(media, seconds, programs=True, start_n=0):
     """Items that fill exactly `seconds` (a multiple of the 2 s GOP): programmes while
     more than a programme plus a filler fits, then fillers, then one filler trimmed to
     close the gap. Used by "fill to time" and to end template days exactly at midnight."""
+    media = fill_pool(media)
     progs = [m for m in media if m["kind"] == "program" and m.get("duration")] if programs else []
     fillers = sorted([m for m in media if m["kind"] == "filler" and m.get("duration")], key=lambda m: -slot_for(m["duration"]))
     if not fillers:
@@ -189,19 +199,28 @@ def fill_items(media, seconds, programs=True, start_n=0):
         raise ValueError(f"gap of {seconds} s is not on the {G} s grid")
     out, n = [], start_n
     min_fill = min(slot_for(f["duration"]) for f in fillers)
+    fits = lambda s: left == s or left - s >= min_fill  # noqa: E731
     while progs:
-        p = progs[n % len(progs)]
-        s = slot_for(p["duration"])
-        if left - s < min_fill and left != s:
+        # next programme in rotation that still fits (a long one that doesn't is skipped,
+        # rather than closing the rest of the gap with a long run of fillers)
+        pick = next((progs[(n + k) % len(progs)] for k in range(len(progs))
+                     if fits(slot_for(progs[(n + k) % len(progs)]["duration"]))), None)
+        if pick is None:
             break
-        out.append(make_item(p, "program"))
-        left -= s
+        out.append(make_item(pick, "program"))
+        left -= slot_for(pick["duration"])
         n += 1
-    for f in fillers:
-        s = slot_for(f["duration"])
-        while left >= s:
-            out.append(make_item(f, "filler"))
-            left -= s
+    k = 0
+    while True:  # fillers in rotation, largest that fits first
+        fit = [f for f in fillers if slot_for(f["duration"]) <= left]
+        if not fit:
+            break
+        big = slot_for(fit[0]["duration"])
+        same = [f for f in fit if slot_for(f["duration"]) == big]
+        f = same[k % len(same)]
+        out.append(make_item(f, "filler"))
+        left -= big
+        k += 1
     if left > 0:
         out.append(trimmed_filler(fillers[0], left))
     return out
@@ -211,6 +230,7 @@ def fill_template(media, day):
     """Default template: program, ad break, ident; a live studio slot every 4th program.
     The day ends exactly at midnight: the last block is dropped if it would run over and
     the rest is closed with fillers (a programme cannot span midnight in this demo)."""
+    media = fill_pool(media)
     programs = [m for m in media if m["kind"] == "program"]
     ads = [m for m in media if m["kind"] == "ad"]
     fillers = [m for m in media if m["kind"] == "filler"]

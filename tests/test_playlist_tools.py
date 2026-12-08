@@ -180,5 +180,51 @@ xml = c.get("/epg.xml").text
 check("EPG uses the EPG title", "Film Double Bill" in xml)
 check("EPG drops ads, idents and fillers", all(t not in xml for t in [a["title"] for a in ads[:1]]))
 
+# round 2 findings
+v = get(P)
+brk = [i for i in v["items"] if i.get("break_id")]
+mid = next((i for i in brk if not i.get("break_duration")), None)
+if mid:
+    r = post(P + "/update_item", {"id": mid["id"], "hard_start": "20:00"})
+    check("R2-1: a hard start on a spot inside an ad break is refused", r.get("_status") == 400 and "ad break" in r.get("_text", ""), r)
+r = post(P + "/insert", {"live": {"seconds": "abc"}})
+check("R2-9: a bad live length gets a readable message", r.get("_status") == 400 and "not a length" in r.get("_text", ""), r)
+r = post(P + "/update_item", {"id": v["items"][0]["id"], "hard_start": "ab:cd"})
+check("R2-9: a bad hard start gets a readable message", r.get("_status") == 400 and "HH:MM" in r.get("_text", ""), r)
+# R2-10: fill skips long programmes that don't fit, and clips taken out of automatic fill
+pick = min(progs, key=lambda m: m["duration"])
+items = scheduler.fill_items(media, scheduler.slot_for(pick["duration"]) + 2 * max(scheduler.slot_for(f["duration"]) for f in fillers))
+check("R2-10: fill picks a programme that fits instead of a run of fillers", any(i["role"] == "program" for i in items),
+      [i["title"] for i in items])
+flagged = [dict(m, meta=dict(m.get("meta") or {}, no_fill=True)) if m["id"] == pick["id"] else m for m in media]
+items = scheduler.fill_items(flagged, 4 * 3600)
+check("R2-10: a clip taken out of automatic fill is not used by fill", all(i.get("media_id") != pick["id"] for i in items))
+r = c.put(f"/api/media/{pick['id']}", json={"auto_fill": False})
+ok = r.status_code == 200 and r.json()["meta"].get("no_fill") is True
+c.put(f"/api/media/{pick['id']}", json={"auto_fill": True})
+check("R2-10: Library can take a clip out of automatic fill and back", ok, r.text[:200])
+# R2-6: events left on a deleted airing are listed and can be opened
+it = next(i for i in get(P)["items"] if i["role"] == "program")
+evr = post("/api/events", {"asset_id": f"item:{it['id']}", "name": "R2 orphan check", "type": "logo",
+                           "start_ref": {"type": "asset_start"}, "start_offset": "0s", "stop_ref": {"type": "asset_start"}, "stop_offset": "5s"})
+post(P + "/delete_many", {"ids": [it["id"]]})
+assets = get("/api/event_assets")["assets"]
+check("R2-6: events on a deleted airing are listed as orphans", any(a["id"] == f"item:{it['id']}" and a.get("group") == "orphan" for a in assets))
+r = c.get("/api/events", params={"asset_id": f"item:{it['id']}"})
+check("R2-6: an orphaned airing's events can be opened", r.status_code == 200, r.status_code)
+for e in [x for x in evr.get("events", []) if x["name"] == "R2 orphan check"]:
+    c.delete(f"/api/events/{e['id']}")
+# R2-12: a deleted reference reads by name, not by id
+res = E.resolve([{"id": "b", "name": "b", "type": "logo", "start_ref": {"type": "event_start", "event_id": "gone"}, "start_offset": "0s",
+                  "stop_ref": {"type": "asset_start"}, "stop_offset": "10s"}], 25 * 60, {}, 25)
+check("R2-12: a missing reference is explained without its id", res["b"]["errors"] and "gone" not in res["b"]["errors"][0], res["b"]["errors"])
+# R2-14: readiness checks every day of the next week for midnight
+rd = get("/api/readiness", params={"hours": 1})
+check("R2-14: readiness checks the next 7 days end at midnight", any("midnight" in x["text"] for x in rd["channel"]), rd["channel"])
+check("R2-14: this test day (left short or long) is named", any(D in x["text"] for x in rd["channel"]), rd["channel"])
+# R2-11: taking a live input that has no signal is refused unless forced
+r = post("/api/control/take_live", {"path": "no-such-input"})
+check("R2-11: Take Live on an input with no signal is refused", r.get("_status") == 409 and "offline" in r.get("_text", ""), r)
+
 print(f"\n{'ALL PASSED' if not fails else f'{fails} FAILED'}")
 sys.exit(1 if fails else 0)

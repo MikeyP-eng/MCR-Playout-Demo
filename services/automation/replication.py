@@ -31,6 +31,11 @@ class Replicator:
         self.last_peer_ok = 0.0
         self.started = time.time()
         self.events = []
+        # Started without reaching the peer: this region may hold stale data, so it serves the
+        # playlist it has (the channel keeps airing) but takes no edits until it reaches its
+        # peer or an operator confirms it should lead. Otherwise edits made here are lost when
+        # a peer with newer data returns.
+        self.isolated = False
 
     def note(self, msg):
         log.info(msg)
@@ -43,6 +48,7 @@ class Replicator:
                 # only a summary of the peer: its own state embeds ours, so nesting would grow forever
                 "peer": {k: (self.peer or {}).get(k) for k in ("region", "role", "epoch", "data_version")},
                 "peer_ok": time.time() - self.last_peer_ok < 5,
+                "isolated": self.isolated,
                 "events": self.events[-10:]}
 
     def is_leader(self):
@@ -59,6 +65,7 @@ class Replicator:
     def promote(self, reason):
         peer_epoch = (self.peer or {}).get("epoch", 0)
         self._set("leader", max(self.epoch, peer_epoch) + 1)
+        self.isolated = False
         self.note(f"region {self.region} promoted: {reason}")
 
     def start(self):
@@ -91,6 +98,9 @@ class Replicator:
         peer = self._probe()
         now = time.time()
         if peer:
+            if self.isolated:
+                self.isolated = False
+                self.note(f"region {self.region} reached region {peer.get('region')}; edits allowed again")
             if self.role == "starting":
                 # The region holding the highest epoch has the newest data and leads.
                 mine = (self.epoch, self.preferred)
@@ -119,6 +129,9 @@ class Replicator:
             if self.role == "starting" and down_for > 3:
                 if self.preferred:
                     self._set("leader")
+                    self.isolated = True
+                    self.note(f"region {self.region} leads without reaching its peer: edits paused until the "
+                              "peer is reached or an operator presses Make leader")
                 else:
                     self._set("follower")
             elif self.role == "follower" and down_for > FAILOVER_SECONDS:

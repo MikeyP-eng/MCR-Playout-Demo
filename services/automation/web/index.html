@@ -61,7 +61,7 @@
         </div>
         <div class="row wrap">
           <input id="livePath" value="live1" size="8" title="SRT/RTMP path published to MediaMTX">
-          <button class="danger" onclick="ctl('take_live',{path:val('livePath')})">Take Live</button>
+          <button class="danger" onclick="takeLive()">Take Live</button>
           <button onclick="ctl('return')">Return to schedule</button>
           <button onclick="ctl('break',{seconds:30})">Ad break 30 s</button>
           <button onclick="ctl('break',{seconds:60})">Ad break 60 s</button>

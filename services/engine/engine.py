@@ -81,12 +81,40 @@ class PlaylistCache:
             self.rescue = pl.get("rescue", [])
             self.events_version += 1
 
+    def retime(self, item_id, slot):
+        """Take Next: give one item a new slot and move the rest of its day (items and their
+        secondary events) by the same amount, straight away. The full playlist is fetched
+        afterwards; this keeps Take Next exact even when that fetch is slow."""
+        with self.lock:
+            k = next((n for n, i in enumerate(self.items) if i["id"] == item_id), None)
+            if k is None:
+                return False
+            it = self.items[k]
+            delta = round(slot - it["slot"], 6)
+            if not delta:
+                return True
+            it["slot"] = slot
+            moved = set()
+            for i in self.items[k + 1:]:
+                if i.get("day") != it.get("day"):
+                    break
+                i["start"] = round(i["start"] + delta, 6)
+                moved.add(i["id"])
+            for e in self.events:
+                if e.get("item_id") in moved:
+                    e["start"] = round(e["start"] + delta, 6)
+                    e["stop"] = round(e["stop"] + delta, 6)
+            self.starts = [i["start"] for i in self.items]
+            self.events_version += 1
+            return True
+
     def fetch_once(self):
         best = None
         for url in AUTOMATION_URLS:
             try:
                 h = httpx.get(f"{url}/api/health", timeout=2).json()
-                self.regions[h["region"]] = {"role": h["role"], "epoch": h["epoch"], "ok": True, "url": url}
+                self.regions[h["region"]] = {"role": h["role"], "epoch": h["epoch"], "ok": True, "url": url,
+                                             "isolated": bool(h.get("isolated"))}
                 if h["role"] == "leader" and (best is None or h["epoch"] > best[1]["epoch"]):
                     best = (url, h)
             except Exception:
@@ -99,7 +127,15 @@ class PlaylistCache:
                 self.source = "cache"
             return None
         url, h = best
-        pl = httpx.get(f"{url}/api/playlist", timeout=5).json()
+        try:
+            pl = httpx.get(f"{url}/api/playlist", timeout=10).json()
+        except Exception:
+            # the playlist we air is no longer the one the leader has: say so instead of
+            # still naming the region it last came from
+            if self.source != "cache" and (self.source != f"region {h['region']}" or time.time() - self.last_ok > 15):
+                log.warning("playlist fetch from region %s failed: airing from local cache", h["region"])
+                self.source = "cache"
+            raise
         tmp = f"{CACHE_DIR}/playlist.json.tmp"
         json.dump(pl, open(tmp, "w"))
         os.replace(tmp, f"{CACHE_DIR}/playlist.json")
@@ -439,13 +475,20 @@ class Engine:
                 self.asrun.log("hold_release", ov["item"], held_s=round(time.time() - ov["since"], 3))
             return {"ok": True, "mode": "schedule"}
 
-    def take_next(self, at):
-        """Automation moved the next item to `at` (a GOP boundary): pull the new playlist
-        now, and if holding, release the hold exactly there."""
-        try:
-            self.playlist.fetch_once()
-        except Exception as e:
-            log.warning("take next: playlist fetch failed: %s", e)
+    def take_next(self, at, item_id=None, slot=None):
+        """Automation moved the next item to `at` (a GOP boundary). With the on-air item's
+        new slot, the local playlist is re-timed at once and the full playlist is fetched in
+        the background (a dense playlist can take seconds to fetch, more than the lead time);
+        without it, the playlist is fetched first. If holding, release the hold exactly there."""
+        def fetch():
+            try:
+                self.playlist.fetch_once()
+            except Exception as e:
+                log.warning("take next: playlist fetch failed: %s", e)
+        if item_id and slot and self.playlist.retime(item_id, float(slot)):
+            threading.Thread(target=fetch, daemon=True).start()
+        else:
+            fetch()
         with self.lock:
             ov = self.override
             if ov and ov["kind"] == "hold":
@@ -758,7 +801,7 @@ def hold(body: dict):
 
 @api.post("/take_next")
 def take_next(body: dict):
-    return engine.take_next(float(body["at"]))
+    return engine.take_next(float(body["at"]), body.get("item_id"), body.get("slot"))
 
 
 @api.post("/rescue")
