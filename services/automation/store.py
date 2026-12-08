@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS sec_events (id TEXT PRIMARY KEY, asset_id TEXT, data TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS markers (asset_id TEXT PRIMARY KEY, data TEXT);
 CREATE TABLE IF NOT EXISTS audit (id TEXT PRIMARY KEY, ts REAL, action TEXT, target TEXT, actor TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS day_undo (n INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, items TEXT, ts REAL);
 """
 
 
@@ -99,6 +100,27 @@ class Store:
     def list_days(self):
         with self.lock:
             return [r["day"] for r in self.db.execute("SELECT day FROM days ORDER BY day")]
+
+    # ---- undo history per day (local to this region; a failover starts a fresh history)
+    def push_undo(self, day, items, depth):
+        with self.lock:
+            self.db.execute("INSERT INTO day_undo(day,items,ts) VALUES(?,?,?)", (day, json.dumps(items), time.time()))
+            self.db.execute("DELETE FROM day_undo WHERE day=? AND n NOT IN "
+                            "(SELECT n FROM day_undo WHERE day=? ORDER BY n DESC LIMIT ?)", (day, day, depth))
+            self.db.commit()
+
+    def pop_undo(self, day):
+        with self.lock:
+            r = self.db.execute("SELECT n, items FROM day_undo WHERE day=? ORDER BY n DESC LIMIT 1", (day,)).fetchone()
+            if not r:
+                return None
+            self.db.execute("DELETE FROM day_undo WHERE n=?", (r["n"],))
+            self.db.commit()
+            return json.loads(r["items"])
+
+    def undo_depth(self, day):
+        with self.lock:
+            return self.db.execute("SELECT COUNT(*) c FROM day_undo WHERE day=?", (day,)).fetchone()["c"]
 
     # ---- secondary events, markers, audit ----------------------------------
     def list_events(self, asset_id=None):

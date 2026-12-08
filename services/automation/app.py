@@ -401,17 +401,42 @@ def media_proxy(mid: str):
 
 
 # ---------------------------------------------------------------- schedule
-def day_view(day):
+def day_view(day, inserted=None):
+    """A day's playlist with start times, lock state and the checks an operator needs
+    while building it: hard starts missed (early or late) and the day's end against
+    midnight (anything past midnight is cut off on air)."""
     items = store.get_day(day) or []
-    t = scheduler.day_start(day)
+    d0 = scheduler.day_start(day)
+    length = scheduler.day_length(day)
+    t = d0
     lock = scheduler.locked_until()
-    out = []
+    out, warnings = [], []
     for it in items:
         e = dict(it, start=t, locked=t < lock)
+        hs = it.get("hard_start")
+        if hs is not None:
+            e["hard_start_delta"] = round(t - (d0 + hs), 3)
+            if abs(e["hard_start_delta"]) > 0.001:
+                late = e["hard_start_delta"] > 0
+                warnings.append({"id": it["id"], "level": "fail" if late else "warn",
+                                 "text": f"{it['title']} should start at {scheduler.fmt_clock(hs)}: "
+                                         f"{'late' if late else 'early'} by {scheduler.fmt_clock(abs(e['hard_start_delta']))}"})
         out.append(e)
         t = round(t + it["slot"], 6)
-    return {"day": day, "items": out, "day_start": scheduler.day_start(day),
-            "day_length": scheduler.day_length(day), "total": t - scheduler.day_start(day)}
+    total = t - d0
+    end_delta = round(total - length, 3)
+    if end_delta > 0.001:
+        warnings.append({"id": None, "level": "fail",
+                         "text": f"Day runs {scheduler.fmt_clock(end_delta)} past midnight; that part is cut off on air"})
+    elif end_delta < -0.001 and items:
+        warnings.append({"id": None, "level": "warn",
+                         "text": f"Day ends {scheduler.fmt_clock(-end_delta)} before midnight; the gap airs rescue content"})
+    v = {"day": day, "items": out, "day_start": d0, "day_length": length, "total": total,
+         "end_delta": end_delta, "warnings": warnings, "tz": config.TZ,
+         "undo": store.undo_depth(day)}
+    if inserted is not None:
+        v["inserted"] = inserted
+    return v
 
 
 @app.get("/api/days")
@@ -436,13 +461,58 @@ def _locked_count(day, items):
     return n
 
 
-def _edit(day, fn):
+UNDO_DEPTH = 30
+
+
+def _put_day(day, items):
+    """Every playlist write keeps the previous version for Undo."""
+    before = store.get_day(day)
+    if before is not None and before != items:
+        store.push_undo(day, before, UNDO_DEPTH)
+    store.put_day(day, items)
+
+
+def _edit(day, fn, inserted=None):
     items = store.get_day(day) or []
     nlock = _locked_count(day, items)
     head, tail = items[:nlock], items[nlock:]
     tail = fn(tail)
-    store.put_day(day, head + tail)
-    return day_view(day)
+    _put_day(day, head + tail)
+    return day_view(day, inserted)
+
+
+def _insert_at(tail, after_id, new):
+    """Insert `new` after `after_id` (None = first editable position); never inside an ad break."""
+    idx = 0
+    if after_id:
+        ids = [i["id"] for i in tail]
+        if after_id in ids:
+            idx = ids.index(after_id) + 1
+    while 0 < idx < len(tail) and tail[idx].get("break_id") and \
+            tail[idx].get("break_id") == tail[idx - 1].get("break_id"):
+        idx += 1
+    return tail[:idx] + new + tail[idx:]
+
+
+def _block_of(items, item_id):
+    """(start, end) indexes of the item, or of its whole ad break."""
+    k = next((n for n, i in enumerate(items) if i["id"] == item_id), None)
+    if k is None:
+        return None
+    bid = items[k].get("break_id")
+    if not bid:
+        return k, k + 1
+    a = k
+    while a > 0 and items[a - 1].get("break_id") == bid:
+        a -= 1
+    b = k
+    while b < len(items) and items[b].get("break_id") == bid:
+        b += 1
+    return a, b
+
+
+def _ready_media():
+    return [m for m in store.list_media() if m["status"] == "ready"]
 
 
 def _media_or_404(mid):
@@ -452,52 +522,349 @@ def _media_or_404(mid):
     return m
 
 
+def _live_seconds(lv):
+    """Live window length: seconds, or HH:MM[:SS]."""
+    s = lv.get("seconds", lv.get("length", 120))
+    try:
+        secs = scheduler.parse_clock(s) if isinstance(s, str) and ":" in s else float(s)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not secs or secs <= 0 or secs > 24 * 3600:
+        raise HTTPException(400, "live window length must be between 1 s and 24 h")
+    return secs
+
+
 @app.post("/api/days/{day}/insert")
 def day_insert(day: str, body: dict):
-    """body: {after_id?, media_id? | live:{title,path,seconds}? | break:{ad_ids:[...]}}"""
+    """body: {after_id?, media_id? | live:{title,path,seconds|"HH:MM:SS"}? | break:{ad_ids:[...]}}.
+    The answer carries `inserted`: the ids of the new rows (the GUI selects the last one)."""
     if body.get("media_id"):
         new = [scheduler.make_item(_media_or_404(body["media_id"]))]
     elif body.get("live"):
         lv = body["live"]
-        new = [scheduler.make_live(lv.get("title", "Live"), lv.get("path", "live1"), int(lv.get("seconds", 120)))]
+        new = [scheduler.make_live(lv.get("title") or "Live", lv.get("path") or "live1", _live_seconds(lv))]
     elif body.get("break"):
-        new = scheduler.make_break([_media_or_404(a) for a in body["break"]["ad_ids"]])
+        ads = body["break"].get("ad_ids") or []
+        if not ads:
+            raise HTTPException(400, "pick at least one ad for the break")
+        new = scheduler.make_break([_media_or_404(a) for a in ads])
     else:
         raise HTTPException(400, "nothing to insert")
+    return _edit(day, lambda tail: _insert_at(tail, body.get("after_id"), new), inserted=[i["id"] for i in new])
 
-    def fn(tail):
-        idx = 0
-        if body.get("after_id"):
-            ids = [i["id"] for i in tail]
-            if body["after_id"] in ids:
-                idx = ids.index(body["after_id"]) + 1
-        # never split an ad break: move the insertion point to the end of the break
-        while 0 < idx < len(tail) and tail[idx].get("break_id") and \
-                tail[idx].get("break_id") == tail[idx - 1].get("break_id"):
-            idx += 1
-        return tail[:idx] + new + tail[idx:]
-    return _edit(day, fn)
+
+def _delete_ids(tail, ids):
+    """Remove items; a break loses only the ads removed (re-laid), or goes whole when its
+    cue-out row is removed."""
+    ids = set(ids)
+    whole = {i["break_id"] for i in tail if i["id"] in ids and i.get("break_id") and i.get("break_duration")}
+    out = [i for i in tail if i["id"] not in ids and i.get("break_id") not in whole]
+    touched = {i["break_id"] for i in tail if i["id"] in ids and i.get("break_id")} - whole
+    for bid in touched:  # re-lay: exact ad lengths, slate tail to the GOP grid, cue-out duration
+        k = next((n for n, i in enumerate(out) if i.get("break_id") == bid), None)
+        if k is not None:
+            j = k
+            while j < len(out) and out[j].get("break_id") == bid:
+                j += 1
+            out = out[:k] + scheduler.close_break(out[k:j]) + out[j:]
+    return out
 
 
 @app.post("/api/days/{day}/delete")
 def day_delete(day: str, body: dict):
     def fn(tail):
-        target = next((i for i in tail if i["id"] == body["id"]), None)
-        if not target:
+        if not any(i["id"] == body["id"] for i in tail):
             raise HTTPException(409, "item is on air, locked or unknown")
-        bid = target.get("break_id")
-        if bid and target.get("break_duration"):  # deleting the cue-out deletes the whole break
-            return [i for i in tail if i.get("break_id") != bid]
-        out = [i for i in tail if i["id"] != body["id"]]
-        if bid:  # re-lay the break: exact ad lengths, slate tail to the GOP grid, cue-out duration
-            k = next((n for n, i in enumerate(out) if i.get("break_id") == bid), None)
-            if k is not None:
-                j = k
-                while j < len(out) and out[j].get("break_id") == bid:
-                    j += 1
-                out = out[:k] + scheduler.close_break(out[k:j]) + out[j:]
-        return out
+        return _delete_ids(tail, [body["id"]])
     return _edit(day, fn)
+
+
+@app.post("/api/days/{day}/delete_many")
+def day_delete_many(day: str, body: dict):
+    """body: {ids: [...]}. Locked and on-air items are left alone and reported."""
+    ids = body.get("ids") or []
+    skipped = []
+
+    def fn(tail):
+        have = {i["id"] for i in tail}
+        skipped.extend(i for i in ids if i not in have)
+        return _delete_ids(tail, ids)
+    v = _edit(day, fn)
+    v["skipped"] = skipped
+    store.add_audit("playlist_delete_many", day, {"after": {"n": len(ids) - len(skipped)}})
+    return v
+
+
+@app.post("/api/days/{day}/undo")
+def day_undo(day: str):
+    """Put back the playlist as it was before the last edit. What is on air or locked
+    stays as it is now; the undone version applies from the first editable item."""
+    prev = store.pop_undo(day)
+    if prev is None:
+        raise HTTPException(409, "nothing to undo")
+    items = store.get_day(day) or []
+    nlock = _locked_count(day, items)
+    nprev = _locked_count(day, prev)
+    store.put_day(day, items[:nlock] + prev[nprev:])
+    store.add_audit("playlist_undo", day, {})
+    return day_view(day)
+
+
+def _copies(items, times=1):
+    out = []
+    for _ in range(max(1, int(times))):
+        out += _fresh_copy(items)
+    for c in out:
+        c.pop("hard_start", None)  # a copied block is not pinned to the original's clock time
+    return out
+
+
+def _source_items(body, day):
+    """The rows to copy: `ids` from `from_day` (default: this day), in playlist order;
+    a selected ad stands for its whole break."""
+    src_day = body.get("from_day") or day
+    src = store.get_day(src_day) or []
+    ids = set(body.get("ids") or [])
+    bids = {i["break_id"] for i in src if i["id"] in ids and i.get("break_id")}
+    rows = [i for i in src if i["id"] in ids or (i.get("break_id") in bids)]
+    if not rows:
+        raise HTTPException(400, "nothing selected to copy")
+    return rows
+
+
+@app.post("/api/days/{day}/paste")
+def day_paste(day: str, body: dict):
+    """Copy and paste: body {ids, from_day?, after_id?, times?}. Copies get new ids
+    (and new break ids, so every SCTE-35 cue stays unique)."""
+    new = _copies(_source_items(body, day), body.get("times", 1))
+    v = _edit(day, lambda tail: _insert_at(tail, body.get("after_id"), new), inserted=[i["id"] for i in new])
+    store.add_audit("playlist_paste", day, {"after": {"rows": len(new)}})
+    return v
+
+
+def _end_of(view, item_id):
+    """Seconds from day start at which this item (or its whole break) ends."""
+    items = view["items"]
+    span = _block_of(items, item_id)
+    if span is None:
+        raise HTTPException(409, "unknown item")
+    last = items[span[1] - 1]
+    return last["start"] + last["slot"] - view["day_start"], last["id"]
+
+
+@app.post("/api/days/{day}/repeat")
+def day_repeat(day: str, body: dict):
+    """Repeat a block of rows until a time: body {ids, until: "HH:MM[:SS]", after_id?, fill?}.
+    Copies go after the block (or after `after_id`) as many whole times as fit before
+    `until`; with fill=true the rest is filled exactly so the next row starts at `until`."""
+    try:
+        until = scheduler.parse_clock(body.get("until"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if until is None:
+        raise HTTPException(400, "until is required (HH:MM or HH:MM:SS)")
+    rows = _source_items(body, day)
+    size = sum(i["slot"] for i in rows)
+    view = day_view(day)
+    after = body.get("after_id") or rows[-1]["id"]
+    t, after = _end_of(view, after)
+    times = int((until - t + 1e-6) // size) if size else 0
+    new = _copies(rows, times) if times > 0 else []
+    gap = round(until - t - times * size, 6)
+    if body.get("fill") and gap > 0:
+        try:
+            new += scheduler.fill_items(_ready_media(), gap)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        gap = 0
+    if not new:
+        raise HTTPException(409, f"the block ({scheduler.fmt_clock(size)}) does not fit before {scheduler.fmt_clock(until)}")
+    v = _edit(day, lambda tail: _insert_at(tail, after, new), inserted=[i["id"] for i in new])
+    v["repeated"], v["gap"] = times, gap
+    store.add_audit("playlist_repeat", day, {"after": {"times": times, "until": body.get("until")}})
+    return v
+
+
+@app.post("/api/days/{day}/fill")
+def day_fill(day: str, body: dict):
+    """Fill to a time: body {after_id?, until: "HH:MM[:SS]", programs?: true}. Adds programmes
+    and fillers after the row so the next row starts exactly at `until` (the last filler is
+    trimmed to the 2 s grid if needed)."""
+    try:
+        until = scheduler.parse_clock(body.get("until"))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if until is None:
+        raise HTTPException(400, "until is required (HH:MM or HH:MM:SS)")
+    view = day_view(day)
+    if body.get("after_id"):
+        t, after = _end_of(view, body["after_id"])
+    else:
+        locked = [i for i in view["items"] if i["locked"]]
+        t = (locked[-1]["start"] + locked[-1]["slot"] - view["day_start"]) if locked else 0.0
+        after = locked[-1]["id"] if locked else None
+    gap = round(until - t, 6)
+    if gap <= 0:
+        raise HTTPException(409, f"that row already ends at {scheduler.fmt_clock(t)}, at or after {scheduler.fmt_clock(until)}")
+    try:
+        new = scheduler.fill_items(_ready_media(), gap, programs=body.get("programs", True) is not False)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return _edit(day, lambda tail: _insert_at(tail, after, new), inserted=[i["id"] for i in new])
+
+
+@app.post("/api/days/{day}/update_item")
+def day_update_item(day: str, body: dict):
+    """Edit one airing: body {id, title?, epg_title?, hard_start? ("HH:MM:SS" or null),
+    live_path?, seconds? (live length), event_skip? [event ids not to run on this airing]}."""
+    def fn(tail):
+        it = next((i for i in tail if i["id"] == body.get("id")), None)
+        if not it:
+            raise HTTPException(409, "item is on air, locked or unknown")
+        if "title" in body and body["title"]:
+            it["title"] = str(body["title"])[:200]
+        if "epg_title" in body:
+            it["epg_title"] = str(body["epg_title"] or "")[:200] or None
+            if it["epg_title"] is None:
+                it.pop("epg_title")
+        if "hard_start" in body:
+            try:
+                hs = scheduler.parse_clock(body["hard_start"])
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            if hs is None:
+                it.pop("hard_start", None)
+            else:
+                it["hard_start"] = hs
+        if it.get("kind") == "live":
+            if body.get("live_path"):
+                it["live_path"] = str(body["live_path"])
+            if body.get("seconds") not in (None, ""):
+                secs = _live_seconds({"seconds": body["seconds"]})
+                it["slot"], it["duration"] = scheduler.slot_for(secs), float(secs)
+        if "event_skip" in body:
+            it["event_skip"] = [str(x) for x in body["event_skip"] or []]
+            if not it["event_skip"]:
+                it.pop("event_skip")
+        return tail
+    v = _edit(day, fn)
+    store.add_audit("playlist_item_update", body.get("id"), {"after": {k: body[k] for k in body if k != "id"}})
+    return v
+
+
+@app.post("/api/days/{day}/set_many")
+def day_set_many(day: str, body: dict):
+    """Set the EPG title of several airings at once: body {ids, epg_title}."""
+    ids = set(body.get("ids") or [])
+
+    def fn(tail):
+        for it in tail:
+            if it["id"] in ids:
+                if body.get("epg_title"):
+                    it["epg_title"] = str(body["epg_title"])[:200]
+                else:
+                    it.pop("epg_title", None)
+        return tail
+    return _edit(day, fn)
+
+
+@app.post("/api/days/{day}/break")
+def day_break_set(day: str, body: dict):
+    """Ad pod editor: body {id (any row of the break), ad_ids: [...]} replaces the break's
+    spots in that order and re-lays it (exact ad lengths, slate tail, SCTE-35 duration).
+    The break keeps its id, so its cue stays the same event."""
+    ads = [_media_or_404(a) for a in body.get("ad_ids") or []]
+    if not ads:
+        raise HTTPException(400, "a break needs at least one ad; delete the break instead")
+
+    def fn(tail):
+        span = _block_of(tail, body.get("id"))
+        if span is None or not tail[span[0]].get("break_id"):
+            raise HTTPException(409, "not an editable ad break")
+        bid = tail[span[0]]["break_id"]
+        new = scheduler.close_break([scheduler.make_item(a, "ad", break_id=bid) for a in ads])
+        first.append(new[0]["id"])
+        return tail[:span[0]] + new + tail[span[1]:]
+    first = []
+    v = _edit(day, fn)
+    v["inserted"] = first
+    store.add_audit("playlist_break_edit", day, {"after": {"ad_ids": body.get("ad_ids")}})
+    return v
+
+
+@app.post("/api/days/{day}/fix_hard_starts")
+def day_fix_hard_starts(day: str):
+    """Fill before every editable row that would start early, so it starts exactly at its
+    hard start. A row that would start late cannot be fixed by filling: it is reported
+    (shorten or delete something before it)."""
+    media = _ready_media()
+    late, fixed = [], []
+
+    def fn(tail):
+        items = store.get_day(day) or []
+        d0 = scheduler.day_start(day)
+        t = d0 + sum(i["slot"] for i in items[:len(items) - len(tail)])
+        out = []
+        for it in tail:
+            hs = it.get("hard_start")
+            if hs is not None:
+                gap = round(d0 + hs - t, 6)
+                if gap > 0.001:
+                    try:
+                        add = scheduler.fill_items(media, gap)
+                    except ValueError as e:
+                        raise HTTPException(400, f"{it['title']}: {e}")
+                    out += add
+                    t = round(t + sum(a["slot"] for a in add), 6)
+                    fixed.append(it["id"])
+                elif gap < -0.001:
+                    late.append({"id": it["id"], "title": it["title"], "late_by": -gap})
+            out.append(it)
+            t = round(t + it["slot"], 6)
+        return out
+    v = _edit(day, fn)
+    v["fixed"], v["late"] = fixed, late
+    store.add_audit("playlist_fix_hard_starts", day, {"after": {"fixed": len(fixed), "late": len(late)}})
+    return v
+
+
+@app.get("/api/event_assets")
+def event_assets():
+    """Every event group an operator can attach secondary events to: library clips, live
+    inputs, live programme titles in the schedule, and (via item:<id>) single airings."""
+    out = [{"id": m["id"], "title": m["title"], "group": "clip", "kind": m["kind"]}
+           for m in store.list_media() if m["status"] == "ready"]
+    paths, titles = {"live1"}, set()
+    for k in range(0, 7):
+        for it in store.get_day(scheduler.today(k)) or []:
+            if it.get("kind") == "live":
+                paths.add(it.get("live_path") or "live1")
+                titles.add(it["title"])
+    out += [{"id": sec.asset_key({"kind": "live", "live_path": p}) or f"live:{p}", "title": f"Every live window on {p}", "group": "live"}
+            for p in sorted(paths)]
+    out += [{"id": sec.live_title_key(t), "title": f"Live programme: {t}", "group": "livetitle"} for t in sorted(titles)]
+    return {"assets": out}
+
+
+@app.get("/api/days/{day}/item_events")
+def day_item_events(day: str, id: str):
+    """Secondary events that run on one airing (asset, live programme and airing-only
+    events), each with whether it is skipped on this airing."""
+    flat = scheduler.flatten(store, [day])
+    it = next((i for i in flat if i["id"] == id), None)
+    if not it:
+        raise HTTPException(404, "unknown item")
+    skip = set(it.get("event_skip") or [])
+    rows = []
+    for key in sec.event_keys(it):
+        for ev in store.list_events(key):
+            rows.append({"id": ev["id"], "name": ev.get("name"), "type": ev["type"], "group": key.split(":")[0] if ":" in key else "asset",
+                         "asset_id": key, "enabled": ev.get("enabled", True), "skipped": ev["id"] in skip})
+    occ = {o["event_id"]: o for o in scheduler.event_occurrences(store, [dict(it, event_skip=[])])}
+    for r in rows:
+        o = occ.get(r["id"])
+        r["start"], r["stop"] = (o["start"], o["stop"]) if o else (None, None)
+    return {"item": it, "events": rows, "keys": sec.event_keys(it)}
 
 
 @app.post("/api/days/{day}/move")
@@ -594,9 +961,9 @@ def day_copy(day: str, body: dict):
                 if t >= used:
                     rest.append(it)
                 t += it["slot"]
-            store.put_day(d, items[:nlock] + _fresh_copy(rest))
+            _put_day(d, items[:nlock] + _fresh_copy(rest))
         else:
-            store.put_day(d, _fresh_copy(src))
+            _put_day(d, _fresh_copy(src))
         done.append(d)
     store.add_audit("playlist_copy", day, {"after": {"to": done}})
     return {"ok": True, "copied_to": done, "days": store.list_days()}
@@ -609,13 +976,13 @@ def day_regenerate(day: str):
     def fn(tail):
         items = store.get_day(day) or []
         used = sum(i["slot"] for i in items[:len(items) - len(tail)])
-        fresh, total = [], used
-        for it in scheduler.fill_template(media, day):
-            if total >= scheduler.day_length(day):
-                break
-            fresh.append(it)
-            total += it["slot"]
-        return fresh
+        if used <= 0:
+            return scheduler.fill_template(media, day)
+        rest = round(scheduler.day_length(day) - used, 6)
+        try:  # keep what is locked; fill the rest so the day still ends exactly at midnight
+            return scheduler.fill_items(media, rest) if rest > 0 else []
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     return _edit(day, fn)
 
 
@@ -636,14 +1003,48 @@ def rescue_list():
 
 
 # ---------------------------------------------------------------- secondary events (PRD phase 1/2)
+def _next_live(match):
+    """The next (or current) scheduled live window that `match` accepts, from the flat playlist."""
+    now = time.time()
+    for it in scheduler.flatten(store, [scheduler.today(k) for k in range(0, 8)]):
+        if it.get("kind") == "live" and it["start"] + it["slot"] > now and match(it):
+            return it
+    return None
+
+
 def _asset_info(asset_id):
-    """(title, frames, is_live) of a primary asset: a library clip or live:<path>."""
-    if asset_id.startswith("live:"):
-        return f"Live window ({asset_id[5:]})", None, True
+    """(title, frames, is_live, calc_frames, note) of an event group: a library clip,
+    live:<path> (every live window on that input), livetitle:<title> (every live window
+    with that programme title) or item:<id> (one airing). A live window has no media end,
+    so its events are previewed against the next scheduled window's slot."""
+    F = config.FPS
+    if asset_id.startswith(("live:", "livetitle:")):
+        kind, val = asset_id.split(":", 1)
+        nxt = _next_live((lambda i: i.get("live_path") == val) if kind == "live" else (lambda i: i.get("title") == val))
+        title = f"Live window ({val})" if kind == "live" else f"Live programme: {val}"
+        if nxt:
+            return title, None, True, int(round(nxt["slot"] * F)),                 f"previewed against the next window: {scheduler.fmt_clock(nxt['slot'])} long"
+        return title, None, True, 3600 * F, "no window scheduled; previewed against a nominal 1 h"
+    if asset_id.startswith("item:"):
+        found = _find_item(asset_id[5:])
+        if not found:
+            for k in range(2, 7):  # also look further ahead
+                d = scheduler.today(k)
+                items = store.get_day(d) or []
+                n = next((n for n, i in enumerate(items) if i["id"] == asset_id[5:]), None)
+                if n is not None:
+                    found = (d, n, items, None)
+                    break
+        if not found:
+            raise HTTPException(404, "unknown playlist item")
+        it = found[2][found[1]]
+        frames = scheduler.asset_frames_for(store, it)
+        return f"This airing only: {it['title']} ({found[0]})", frames, it.get("kind") == "live", frames, None
     m = store.get_media(asset_id)
     if not m:
         raise HTTPException(404, "unknown primary asset")
-    return m["title"], scheduler.frames_of(m["duration"]) if m.get("duration") else None, False
+    fr = scheduler.frames_of(m["duration"]) if m.get("duration") else None
+    return m["title"], fr, False, fr, None
 
 
 def _markers(asset_id):
@@ -651,9 +1052,7 @@ def _markers(asset_id):
 
 
 def _event_view(asset_id, evs):
-    title, frames, live = _asset_info(asset_id)
-    # live: preview against a nominal 1 h window; on air the scheduled slot is used
-    calc_frames = frames if not live else 3600 * config.FPS
+    title, frames, live, calc_frames, note = _asset_info(asset_id)
     res = sec.resolve(evs, calc_frames, _markers(asset_id), config.FPS)
     F = config.FPS
     rows = []
@@ -665,6 +1064,7 @@ def _event_view(asset_id, evs):
                          "duration": sec.fmt_tc(r["duration"], F, signed=False) if r["duration"] >= 0 else sec.fmt_tc(r["duration"], F),
                          "start_frames": r["start"], "stop_frames": r["stop"]}})
     return {"asset_id": asset_id, "title": title, "live": live, "fps": F, "frames": frames,
+            "calc_frames": calc_frames, "calc_note": note,
             "duration_tc": sec.fmt_tc(frames, F) if frames else None,
             "markers": store.get_markers(asset_id), "events": rows,
             "types": {k: {"resource": v[0], "priority": v[1]} for k, v in sec.EVENT_TYPES.items()},
@@ -798,7 +1198,7 @@ def asrun_csv(day: str | None = None):
 # ---------------------------------------------------------------- EPG
 @app.get("/epg.xml")
 def epg_xml():
-    ds = [scheduler.today(k) for k in range(0, 3)]
+    ds = [scheduler.today(k) for k in range(0, 8)]  # a week ahead, as EPG consumers expect
     return Response(epg.build(store, ds), media_type="application/xml")
 
 

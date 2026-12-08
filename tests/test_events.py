@@ -74,7 +74,9 @@ check("FR-031 outside asset", any("outside" in x for x in bad["o"]["errors"]))
 check("FR-031 invalid offset", any("offset" in x for x in bad["x"]["errors"]))
 check("FR-031 missing reference", any("reference" in x for x in bad["r"]["errors"]))
 r = E.resolve([ev("p", A0, "+10s", A0, "+30s", priority=80), ev("q", A0, "+20s", A0, "+40s")], hour, {}, FPS)
-check("FR-024 overlap on one resource flagged, priority decides", any("p wins" in w for w in r["q"]["warnings"]))
+check("FR-024 overlap on one resource flagged, priority decides",
+      any("overlaps p" in w and "the other event wins" in w for w in r["q"]["warnings"])
+      and any("overlaps q" in w and "this event wins" in w for w in r["p"]["warnings"]))
 # live primary: asset end = end of the scheduled slot (proposal)
 o = E.expand({"id": "L", "start": 0.0}, [ev("a", AE, "-30s", AE, 0, typ="countdown")], 120 * FPS, {}, FPS)[0]
 check("live: asset end = slot end (120 s), countdown 90-120 s", (o["start"], o["stop"]) == (90.0, 120.0))
