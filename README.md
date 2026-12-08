@@ -63,7 +63,7 @@ Later starts take seconds. When it prints **On air**, open
 | Rescue content | Playout tab, Library tab | Flag clips as rescue on the Library page (the station ident by default). Rescue airs automatically on a playlist hole, missing media, a stalled decoder or a lost live feed, and on demand with **Rescue now**. As-run logs each rescue with its reason; the Status tab alarms on automatic rescue. |
 | Readiness | Playout tab | Next 3 hours checked every 5 s: media ingested and on disk, clip fits its slot, captions, secondary-event errors, live source online (MediaMTX); plus engine, rescue content and cache horizon. |
 | Coming up | Playout tab | Poster and a playable preview of the next asset, with its video type, audio tracks and captions. |
-| Daily grid | Schedule tab | Today's 24 h playlist (template-filled). Items on air or within 30 s are locked. Drag clips, an ad break or a live window from the library panel onto the playlist, drag rows to reorder (ad breaks move as one block), or use the insert, move and delete buttons. **Copy day to...** copies a day onto future days (today: only after the on-air item). |
+| Daily grid | Schedule tab | Today's 24 h playlist (template-filled). Items on air or within 30 s are locked. Drag clips, an ad break or a live window from the library panel onto the playlist, drag rows to reorder (ad breaks move as one block), or use the insert, move and delete buttons. **Copy day to...** copies a day onto future days (today: only after the on-air item). Build tools: ad pod picker, live title/input/length, tick rows to copy, paste, repeat until a time or delete, fill to a time, hard starts, Undo, and a row edit panel (EPG title, pod editor, per-airing events). Warnings show missed hard starts and a day that does not end at midnight. |
 | Media ingest | Library tab | Upload any video: it is normalised to the house format (720p25 H.264/AAC 48 kHz, every audio track kept) and QC'd (black and silence detection). Then schedule it. |
 | Library details | Library tab | Click an item: poster, house and source video type, audio tracks (language and label editable), closed captions (embedded flag, SCC sidecars validated on upload), side files (attach, download, remove), rescue flag, QC notes. |
 | Take live | Playout tab | "Take live" switches to the SRT studio feed (`live1`); "Return to schedule" joins the schedule in progress. Scheduled live windows switch automatically. |
@@ -92,6 +92,7 @@ Stream > Custom, server `srt://<chromebook-ip>:8890?streamid=publish:live1`
 ./scripts/check.sh                                              # end-to-end smoke check
 docker compose run --rm engine python3 -m tests.field_order_test # interlace field-order test
 docker compose exec automation-a python3 -m tests.test_gui_poc  # GUI POC: library, rescue, Take Next, Hold, copy day (edits playlists)
+docker compose exec automation-a python3 -m tests.test_playlist_tools  # playlist build tools (rebuilds the day 5 days ahead)
 ./scripts/failover-demo.sh                                      # dual-region failover and cache
 python3 scripts/soak.py 24                                      # 24 h unattended run, writes a CSV
 ```

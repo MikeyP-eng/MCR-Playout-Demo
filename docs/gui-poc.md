@@ -20,11 +20,25 @@ item is built so the MVP extends it rather than replacing it.
 | WebRTC program preview | Playout tab, Program player | Engine output goes over UDP to a small relay that re-encodes audio to Opus and publishes to MediaMTX; the GUI plays it over WHEP (well under a second behind air). Falls back to HLS by itself if WebRTC can't connect. | On AWS: MediaLive confidence output or MediaConnect to a WebRTC gateway |
 | Drag-and-drop day builder | Schedule tab | Drag clips, an ad break or a live window from the library panel onto the playlist; drag rows to reorder. Ad breaks move as one block; on-air and locked items never move. | |
 | Copy a day | Schedule tab, "Copy day to..." | Copies a day onto any future days with new item and break ids. Past days are refused; for today only the part after the on-air item is replaced. | Week templates |
+| Ad pod picker and pod editor | Schedule tab, Ad break row; row edit panel | Build the pod from any ads in airing order before inserting; edit a scheduled break's ads (add, remove, reorder). The break is re-laid (exact ad lengths, slate tail to the 2 s grid, SCTE-35 duration) and keeps its cue id. | Ad decisioning |
+| Live window settings | Schedule tab, Live row; row edit panel | Title, live input path and length (HH:MM:SS) on insert, and editable afterwards. | |
+| Multi-select, copy/paste, delete | Schedule tab, Selection row | Tick rows (shift-click for a range). Copy and paste after the selected row on any day, N times (new ids and break ids); delete ticked rows with a confirm. | |
+| Repeat until, fill to time | Schedule tab, To a time row | Repeat the ticked block until a clock time; fill after the selected row with programmes and fillers so the next row starts exactly at a time (last filler trimmed to the 2 s grid). | |
+| Hard starts | Row edit panel; Fix hard starts | Pin a row to a clock time. Early or late shows on the row and in the day warnings; Fix hard starts fills before early rows and reports late ones. | |
+| Undo | Schedule tab, Undo | Last 30 playlist changes per day. What is on air stays; the undone version applies from the first editable row. | |
+| Day warnings | Schedule tab | Hard starts missed, and the day ending before or after midnight (anything past midnight is cut off). Refill from template now ends the day exactly at midnight. | |
+| Per-airing events | Row edit panel | Lists every secondary event on that airing (clip, live input, live programme, airing-only) with a tick to skip one on this airing only; "Add event for this airing" opens the Events tab on `item:<id>`. | |
+| Live programme events | Secondary events tab | Events can attach to every live window with a title (`livetitle:<title>`) as well as to every window on an input (`live:<path>`). A live preview uses the next scheduled window's real length. | |
+| EPG titles | Row edit panel | EPG title per row (or for all ticked rows). Rows next to each other with the same EPG title are one EPG programme; `-` joins a row to the programme before it. The EPG covers a week. | |
 
 All of it is HTTP API first (GUI = API): `PUT /api/media/{id}`, `POST /api/media/{id}/sidefile`,
 `POST /api/control/take_next`, `/hold`, `/rescue`, `GET /api/readiness`,
-`POST /api/days/{day}/reorder`, `/copy`. Operator actions go through the playout adapter,
+`POST /api/days/{day}/reorder`, `/copy`, `/insert`, `/break`, `/update_item`, `/set_many`, `/paste`,
+`/repeat`, `/fill`, `/fix_hard_starts`, `/delete_many`, `/undo`, `GET /api/days/{day}/item_events`,
+`GET /api/event_assets`. Operator actions go through the playout adapter,
 so the MediaLive adapter maps them at deployment.
+
+Playlist build tools are tested with `tests/test_playlist_tools.py` (36 checks).
 
 Tested end to end in the cloud with `tests/test_gui_poc.py` (42 checks, all pass), plus a
 browser run: WebRTC preview playing, drag from the library and row drag in Chromium.

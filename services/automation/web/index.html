@@ -120,27 +120,50 @@
       <h3>Library <span class="small muted">drag onto the playlist</span></h3>
       <div class="row"><input id="libFilter" placeholder="Filter" size="10" oninput="renderLibPanel()">
         <select id="libKind" onchange="renderLibPanel()"><option value="">All</option><option>program</option><option>ad</option><option>filler</option><option>slate</option></select></div>
-      <div class="dragitem special" draggable="true" data-drag='{"type":"break"}'>Ad break <span class="muted small">(2 ads, SCTE-35)</span></div>
-      <div class="dragitem special" draggable="true" data-drag='{"type":"live"}'>Live window 2 min <span class="muted small">(live1)</span></div>
+      <div class="dragitem special" draggable="true" data-drag='{"type":"break"}'>Ad break <span class="muted small" id="libBreakNote">(the pod below, SCTE-35)</span></div>
+      <div class="dragitem special" draggable="true" data-drag='{"type":"live"}'>Live window <span class="muted small" id="libLiveNote">(the live settings below)</span></div>
       <div id="libList"></div>
     </div>
     <div class="card" style="flex:1;min-width:0">
       <div class="row between wrap">
-        <div class="row"><h3>Daily playlist</h3> <select id="daySel"></select></div>
+        <div class="row"><h3>Daily playlist</h3> <select id="daySel"></select>
+          <button id="btnUndo" onclick="undo()" title="Put back the playlist as it was before the last change (what is on air stays)">Undo</button></div>
         <div class="row wrap">
-          <span class="muted small">Insert after selected row:</span>
-          <select id="insMedia"></select>
-          <button onclick="insertMedia()">Insert clip</button>
-          <button onclick="insertBreak()">Insert ad break</button>
-          <button onclick="insertLive()">Insert live 2 min</button>
-          <button onclick="regen()" title="Refill everything after the on-air item from the template">Refill from template</button>
+          <button onclick="regen()" title="Refill everything after the on-air item from the template; the day still ends at midnight">Refill from template</button>
           <button onclick="toggleCopy()">Copy day to...</button>
         </div>
       </div>
+      <div class="toolbox">
+        <div class="row wrap"><b class="small tlabel">Insert</b><span class="muted small">after the selected row:</span>
+          <select id="insMedia"></select><button onclick="insertMedia()">Insert clip</button></div>
+        <div class="row wrap"><b class="small tlabel">Ad break</b>
+          <select id="podAd"></select><button onclick="podAdd()">Add to pod</button>
+          <span id="podList" class="small"></span>
+          <button onclick="insertBreak()">Insert ad break</button></div>
+        <div class="row wrap"><b class="small tlabel">Live</b>
+          <input id="liveTitle" value="Live: studio feed" size="18" placeholder="Programme title">
+          <input id="livePathIns" value="live1" size="6" title="Live input path (SRT/RTMP path on MediaMTX)">
+          <input id="liveLen" value="00:02:00" size="8" title="Window length, HH:MM:SS">
+          <button onclick="insertLive()">Insert live</button></div>
+        <div class="row wrap"><b class="small tlabel">Selection</b><span id="selInfo" class="small muted">tick rows (shift-click for a range)</span>
+          <button onclick="copySel()">Copy</button>
+          <button onclick="pasteSel()" title="Paste the copied rows after the selected row">Paste</button>
+          <input id="pasteTimes" value="1" size="2" title="How many times to paste">x
+          <button onclick="delSel()" class="danger">Delete ticked</button>
+          <button onclick="clearSel()">Clear</button></div>
+        <div class="row wrap"><b class="small tlabel">To a time</b>
+          <input id="untilT" value="06:00:00" size="8" title="HH:MM or HH:MM:SS, channel time">
+          <button onclick="repeatSel()" title="Repeat the ticked rows after themselves as many times as fit before the time">Repeat ticked until</button>
+          <label class="small"><input type="checkbox" id="repeatFill" checked> then fill exactly</label>
+          <button onclick="fillTo()" title="Add programmes and fillers after the selected row so the next row starts exactly at the time">Fill to time</button>
+          <button onclick="fixHard()" title="Fill before rows that would start before their hard start">Fix hard starts</button></div>
+      </div>
       <div id="copyPanel" class="copypanel hidden"></div>
+      <div id="dayWarn"></div>
       <div class="muted small" id="dayInfo"></div>
-      <div class="tablewrap"><table id="grid"><thead><tr><th></th><th>Start</th><th>Title</th><th>Type</th><th>Dur</th><th>Signals</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="tablewrap"><table id="grid"><thead><tr><th><input type="checkbox" id="tickAll" title="Tick every editable row"></th><th></th><th>Start</th><th>Title</th><th>Type</th><th>Dur</th><th>Signals</th><th></th></tr></thead><tbody></tbody></table></div>
     </div>
+    <div class="card detail" id="itemPanel"><span class="muted">Select a row to edit it: title, EPG title, hard start, live length, the ads in a break, and the secondary events on that airing.</span></div>
   </div>
 </section>
 

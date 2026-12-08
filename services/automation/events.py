@@ -190,7 +190,7 @@ def resolve(events, asset_frames, markers, fps):
                     for x, y in ((a, b), (b, a)):
                         out[x["id"]]["warnings"].append(
                             f"overlaps {y.get('name') or y['id']} on {resource(a)}; "
-                            f"{win.get('name') or win['id']} wins (priority)")
+                            + ("this event wins (priority)" if win is x else "the other event wins (priority)"))
     return out
 
 
@@ -243,3 +243,26 @@ def asset_key(item):
     if item.get("kind") == "live":
         return f"live:{item.get('live_path', 'live1')}"
     return None
+
+
+def live_title_key(title):
+    return f"livetitle:{title}"
+
+
+def item_key(item_id):
+    return f"item:{item_id}"
+
+
+def event_keys(item):
+    """Every event group that applies to one airing, most general first: the asset (every
+    airing of the clip, or every live window on that path), the live programme (every live
+    window with this title), and the airing itself (this playlist item only)."""
+    keys = []
+    k = asset_key(item)
+    if k:
+        keys.append(k)
+    if item.get("kind") == "live" and item.get("title"):
+        keys.append(live_title_key(item["title"]))
+    if item.get("id"):
+        keys.append(item_key(item["id"]))
+    return keys

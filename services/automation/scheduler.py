@@ -149,8 +149,68 @@ def pick_pod(ads, n, target=60):
     return [rot[0], rot[1 % len(rot)]]
 
 
+def parse_clock(value):
+    """'HH:MM', 'HH:MM:SS' or seconds -> seconds from the start of the day."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    parts = [float(p) for p in str(value).strip().split(":")]
+    if len(parts) == 2:
+        parts.append(0.0)
+    if len(parts) != 3 or not (0 <= parts[0] <= 24 and 0 <= parts[1] < 60 and 0 <= parts[2] < 60):
+        raise ValueError(f"not a time of day: {value}")
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def fmt_clock(seconds):
+    s = int(round(seconds))
+    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}"
+
+
+def trimmed_filler(media, seconds):
+    """A filler clip cut to a shorter GOP-aligned slot (closes the last few seconds exactly)."""
+    it = make_item(media, "filler")
+    it["slot"] = it["duration"] = float(seconds)
+    it["trimmed"] = True
+    return it
+
+
+def fill_items(media, seconds, programs=True, start_n=0):
+    """Items that fill exactly `seconds` (a multiple of the 2 s GOP): programmes while
+    more than a programme plus a filler fits, then fillers, then one filler trimmed to
+    close the gap. Used by "fill to time" and to end template days exactly at midnight."""
+    progs = [m for m in media if m["kind"] == "program" and m.get("duration")] if programs else []
+    fillers = sorted([m for m in media if m["kind"] == "filler" and m.get("duration")], key=lambda m: -slot_for(m["duration"]))
+    if not fillers:
+        raise ValueError("no filler clips in the library to fill with")
+    left = int(round(seconds))
+    if left % G:
+        raise ValueError(f"gap of {seconds} s is not on the {G} s grid")
+    out, n = [], start_n
+    min_fill = min(slot_for(f["duration"]) for f in fillers)
+    while progs:
+        p = progs[n % len(progs)]
+        s = slot_for(p["duration"])
+        if left - s < min_fill and left != s:
+            break
+        out.append(make_item(p, "program"))
+        left -= s
+        n += 1
+    for f in fillers:
+        s = slot_for(f["duration"])
+        while left >= s:
+            out.append(make_item(f, "filler"))
+            left -= s
+    if left > 0:
+        out.append(trimmed_filler(fillers[0], left))
+    return out
+
+
 def fill_template(media, day):
-    """Default template: program, ad break, ident; a live studio slot every 4th program."""
+    """Default template: program, ad break, ident; a live studio slot every 4th program.
+    The day ends exactly at midnight: the last block is dropped if it would run over and
+    the rest is closed with fillers (a programme cannot span midnight in this demo)."""
     programs = [m for m in media if m["kind"] == "program"]
     ads = [m for m in media if m["kind"] == "ad"]
     fillers = [m for m in media if m["kind"] == "filler"]
@@ -158,7 +218,7 @@ def fill_template(media, day):
         return []
     items, total, n = [], 0, 0
     length = day_length(day)
-    while total < length:
+    while True:
         p = programs[n % len(programs)]
         block = [make_item(p, "program")]
         if ads:
@@ -167,10 +227,17 @@ def fill_template(media, day):
             block.append(make_live("Live: studio feed", "live1", 120))
         if fillers:
             block.append(make_item(fillers[n % len(fillers)], "filler"))
-        for b in block:
-            items.append(b)
-            total += b["slot"]
+        size = sum(b["slot"] for b in block)
+        if fillers and total + size > length:
+            break
+        items += block
+        total += size
         n += 1
+        if total >= length:
+            return items
+    rest = round(length - total, 6)
+    if rest > 0:
+        items += fill_items(media, rest, start_n=n)
     return items
 
 
@@ -213,14 +280,25 @@ def event_occurrences(store, flat):
     by_asset = {}
     for ev in store.list_events():
         by_asset.setdefault(ev["asset_id"], []).append(ev)
-    out = []
+    out, mk_cache = [], {}
+
+    def markers_of(key):
+        if key not in mk_cache:
+            mk_cache[key] = {m["id"]: m["frames"] for m in store.get_markers(key)}
+        return mk_cache[key]
+
     for it in flat:
-        key = E.asset_key(it)
-        evs = by_asset.get(key)
-        if not evs:
+        keys = E.event_keys(it)
+        if not any(k in by_asset for k in keys):
             continue
-        markers = {m["id"]: m["frames"] for m in store.get_markers(key)}
-        out += E.expand(it, evs, asset_frames_for(store, it), markers, F)
+        skip = set(it.get("event_skip") or [])
+        base = markers_of(keys[0]) if keys else {}
+        frames = asset_frames_for(store, it)
+        for key in keys:
+            evs = [e for e in by_asset.get(key, []) if e["id"] not in skip]
+            if evs:
+                # per-programme and per-airing events can use the asset's markers too
+                out += E.expand(it, evs, frames, {**base, **markers_of(key)}, F)
     return sorted(out, key=lambda o: (o["cue_time"], o["start"]))
 
 
